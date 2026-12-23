@@ -33,20 +33,25 @@ foreach(_f "${PS4_LIBCXX}/lib/libc++.a" "${PS4_LIBCXX}/include/c++/v1/print" "${
   endif()
 endforeach()
 
-# Swap the include directories. REPLACE is silent when nothing matches, so check it matched:
-# a kit change that renamed these flags would otherwise build against libc++ 11 without a word.
-set(_old_cxx "-isystem ${OO_PS4_TOOLCHAIN}/include/c++/v1")
-string(FIND "${CMAKE_CXX_FLAGS_INIT}" "${_old_cxx}" _at)
-if(_at EQUAL -1)
-  message(FATAL_ERROR "ps4-cxx23: the kit's C++ flags no longer contain '${_old_cxx}'; update this file")
+# CMake reads a toolchain file more than once and the kit's file is guarded, so the flags may
+# already be ours: only swap once.
+string(FIND "${CMAKE_CXX_FLAGS_INIT}" "-nostdinc++ -isystem ${PS4_LIBCXX}/include/c++/v1" _done)
+if(_done EQUAL -1)
+  # REPLACE is silent when nothing matches, so check it matched: a kit change that renamed these
+  # flags would otherwise build against libc++ 11 without a word.
+  set(_old_cxx "-isystem ${OO_PS4_TOOLCHAIN}/include/c++/v1")
+  string(FIND "${CMAKE_CXX_FLAGS_INIT}" "${_old_cxx}" _at)
+  if(_at EQUAL -1)
+    message(FATAL_ERROR "ps4-cxx23: the kit's C++ flags no longer contain '${_old_cxx}'; update this file")
+  endif()
+  string(REPLACE "${_old_cxx}" "-nostdinc++ -isystem ${PS4_LIBCXX}/include/c++/v1 -isystem ${_fixinc}"
+         CMAKE_CXX_FLAGS_INIT "${CMAKE_CXX_FLAGS_INIT}")
+  set(CMAKE_C_FLAGS_INIT "-isystem ${_fixinc} ${CMAKE_C_FLAGS_INIT}")
+  set(CMAKE_ASM_FLAGS_INIT "-isystem ${_fixinc} ${CMAKE_ASM_FLAGS_INIT}")
+  foreach(_lang C CXX ASM)
+    set(CMAKE_${_lang}_FLAGS_INIT "${CMAKE_${_lang}_FLAGS_INIT} -march=btver2 -U__FreeBSD__ -nostdlibinc")
+  endforeach()
 endif()
-string(REPLACE "${_old_cxx}" "-nostdinc++ -isystem ${PS4_LIBCXX}/include/c++/v1 -isystem ${_fixinc}"
-       CMAKE_CXX_FLAGS_INIT "${CMAKE_CXX_FLAGS_INIT}")
-set(CMAKE_C_FLAGS_INIT "-isystem ${_fixinc} ${CMAKE_C_FLAGS_INIT}")
-set(CMAKE_ASM_FLAGS_INIT "-isystem ${_fixinc} ${CMAKE_ASM_FLAGS_INIT}")
-foreach(_lang C CXX ASM)
-  set(CMAKE_${_lang}_FLAGS_INIT "${CMAKE_${_lang}_FLAGS_INIT} -march=btver2 -U__FreeBSD__ -nostdlibinc")
-endforeach()
 
 set(CMAKE_C_STANDARD_LIBRARIES
     "-lc -lkernel ${PS4_LIBCXX}/lib/libc++.a ${OO_PS4_TOOLCHAIN}/lib/libunwind.a ${ORBIS_CRT1}")
