@@ -165,7 +165,10 @@ jobs:
       - name: Build
         run: |
           set -euo pipefail
-          cmake -S .rexglue -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release \
+          # headless: all of ReXGlue through the headless UI test project, which adds it.
+          src=.rexglue; [ "${{ matrix.ui }}" = headless ] && src=tests/headless-ui
+          cmake -S "$src" -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DREXGLUE_DIR="$PWD/.rexglue" \
             -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
             -DCMAKE_C_FLAGS="${{ matrix.cflags }}" \
             -DCMAKE_CXX_FLAGS="${{ matrix.cxxflags }}" \
@@ -175,6 +178,9 @@ jobs:
           grep -E 'error:' "$RUNNER_TEMP/linux-build.log" | sort | uniq -c | sort -rn | head -60 || true
           tail -3 "$RUNNER_TEMP/linux-build.log"
           exit $rc
+      - if: matrix.ui == 'headless'
+        name: Headless UI loop test
+        run: ./build-linux/headless_ui
 
   stack:
     name: our patches apply on top of WWE upstream's SDK patches
