@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 7e3ff1c..82892f9 100644
+index 7e3ff1c..6ca1049 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -26,6 +26,13 @@ option(REXGLUE_ENABLE_TRACY                "Enable Tracy profiler integration" O
@@ -21,8 +21,8 @@ index 7e3ff1c..82892f9 100644
  
  add_subdirectory(src/core)
 +if(REXGLUE_HEADLESS_UI)
-+    # Every target in this tree (some don't link rexcore), and through rexcore's PUBLIC
-+    # definitions the app that adds this tree (rex_app.cpp and the entry point build there).
++    # Every target in this tree (some don't link rexcore). Apps get it from the libraries they
++    # link: rexcore here, rexruntime in src/system (rex_app.cpp and the entry point build there).
 +    add_compile_definitions(REX_UI_HEADLESS=1)
 +    target_compile_definitions(rexcore PUBLIC REX_UI_HEADLESS=1)
 +endif()
@@ -363,10 +363,10 @@ index 531f8f7..d533427 100644
  #include <netinet/ip.h>
  #include <sys/socket.h>
 diff --git a/src/system/CMakeLists.txt b/src/system/CMakeLists.txt
-index fc46d86..05d2f5d 100644
+index fc46d86..4d3a4ad 100644
 --- a/src/system/CMakeLists.txt
 +++ b/src/system/CMakeLists.txt
-@@ -83,13 +83,16 @@ target_link_libraries(rexruntime
+@@ -83,13 +83,19 @@ target_link_libraries(rexruntime
          fmt::fmt
          spdlog::spdlog
          tomlplusplus
@@ -379,6 +379,9 @@ index fc46d86..05d2f5d 100644
  
 +if(NOT REXGLUE_HEADLESS_UI)
 +    target_link_libraries(rexruntime PUBLIC SDL3::SDL3)
++else()
++    # rexcore's PUBLIC define stops at rexruntime's PRIVATE link; the app compiles UI headers too.
++    target_compile_definitions(rexruntime PUBLIC REX_UI_HEADLESS=1)
 +endif()
 +
  if(REXGLUE_ENABLE_TRACY)
@@ -457,17 +460,22 @@ index e1a5287..5161c10 100644
    return nullptr;
  #else
 diff --git a/src/ui/rex_app.cpp b/src/ui/rex_app.cpp
-index b94fe9e..a6018ba 100644
+index b94fe9e..dd8c284 100644
 --- a/src/ui/rex_app.cpp
 +++ b/src/ui/rex_app.cpp
-@@ -305,9 +305,17 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
-   return true;
- }
+@@ -46,6 +46,10 @@
+ #include <filesystem>
+ #include <string_view>
  
 +#if REX_UI_HEADLESS
 +#include <rex/audio/nop/nop_audio_system.h>
 +#endif
 +
+ REXCVAR_DEFINE_STRING(gpu_plugin, "", "GPU",
+                       "GPU emulation plugin to load at startup (e.g. 'xenos'); empty disables "
+                       "GPU emulation")
+@@ -307,7 +311,11 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
+ 
  bool ReXApp::SetupPresentation() {
    config_.gpu_plugin = REXCVAR_GET(gpu_plugin);
 +#if REX_UI_HEADLESS
