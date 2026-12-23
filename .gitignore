@@ -1,0 +1,9 @@
+build/
+out/
+*.xex
+*.xexp
+*.iso
+*.pkg
+generated/
+.DS_Store
+*.todo
