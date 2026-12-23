@@ -79,9 +79,10 @@ jobs:
         run: |
           set -euo pipefail
           cmake -S tests/runtime -B build-rt -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_CXX_FLAGS="-stdlib=libc++" \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_C_FLAGS="-march=btver2" -DCMAKE_CXX_FLAGS="-stdlib=libc++ -march=btver2" \
             -DREXGLUE_DIR="$PWD/.rexglue"
           cmake --build build-rt
+          # Same instruction set as the PS4 (Jaguar), so the run exercises what the console will.
           ./build-rt/runtime
 
   stack:
