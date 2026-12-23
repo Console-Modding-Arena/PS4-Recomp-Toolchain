@@ -54,7 +54,7 @@ index 745db87..cdaba92 100644
 diff --git a/libcxxabi/src/cxa_thread_atexit.cpp b/libcxxabi/src/cxa_thread_atexit.cpp
 --- a/libcxxabi/src/cxa_thread_atexit.cpp
 +++ b/libcxxabi/src/cxa_thread_atexit.cpp
-@@ -106,7 +106,8 @@
+@@ -106,16 +106,23 @@
  
  #endif // HAVE___CXA_THREAD_ATEXIT_IMPL
  
@@ -64,7 +64,22 @@ diff --git a/libcxxabi/src/cxa_thread_atexit.cpp b/libcxxabi/src/cxa_thread_atex
  extern "C" {
  
    _LIBCXXABI_FUNC_VIS int __cxa_thread_atexit(Dtor dtor, void* obj, void* dso_symbol) throw() {
-@@ -142,5 +143,5 @@
+ #ifdef HAVE___CXA_THREAD_ATEXIT_IMPL
+     return __cxa_thread_atexit_impl(dtor, obj, dso_symbol);
+ #else
++#if defined(__ORBIS__)
++    // ps4-recomp: no C-library implementation exists, and the PS4 link rejects the undefined
++    // weak reference, so go straight to the fallback.
++    {
++#else
+     if (__cxa_thread_atexit_impl) {
+       return __cxa_thread_atexit_impl(dtor, obj, dso_symbol);
+     } else {
++#endif
+       // Initialize the dtors std::__libcpp_tls_key (uses __cxa_guard_*() for
+       // one-time initialization and __cxa_atexit() for destruction)
+       static DtorsManager manager;
+@@ -142,5 +149,5 @@
  #endif // HAVE___CXA_THREAD_ATEXIT_IMPL
    }
  } // extern "C"
