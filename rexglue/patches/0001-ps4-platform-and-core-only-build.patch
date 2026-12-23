@@ -436,10 +436,10 @@ index fb794b2..a352fc4 100644
  #include <string>
 diff --git a/src/core/ps4_signal_context.h b/src/core/ps4_signal_context.h
 new file mode 100644
-index 0000000..7c1378b
+index 0000000..bef6117
 --- /dev/null
 +++ b/src/core/ps4_signal_context.h
-@@ -0,0 +1,128 @@
+@@ -0,0 +1,139 @@
 +/**
 + * PS4 port: the kernel is FreeBSD-derived and delivers a FreeBSD amd64 ucontext to SA_SIGINFO
 + * handlers, but the OpenOrbis SDK's musl headers declare Linux's ucontext/mcontext. Reading the
@@ -467,6 +467,17 @@ index 0000000..7c1378b
 +
 +#include <cstddef>
 +#include <cstdint>
++
++// musl declares the Linux gregs indices only under _GNU_SOURCE. They are fixed by the x86-64 Linux
++// ABI; define them when the SDK did not, for this bridge and the shared handler code.
++#ifndef REG_RIP
++enum : int {
++  REG_R8 = 0, REG_R9, REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15,
++  REG_RDI, REG_RSI, REG_RBP, REG_RBX, REG_RDX, REG_RAX, REG_RCX, REG_RSP,
++  REG_RIP, REG_EFL, REG_CSGSFS, REG_ERR, REG_TRAPNO, REG_OLDMASK, REG_CR2
++};
++#endif
++static_assert(REG_R8 == 0 && REG_RIP == 16 && REG_CR2 == 22);
 +
 +namespace rex::arch::ps4 {
 +
@@ -595,10 +606,10 @@ index b4b885a..1d5995e 100644
  #include <sys/ioctl.h>
  #include <unistd.h>
 diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
-index 9ac8d15..2051200 100644
+index 9ac8d15..6abc5a9 100644
 --- a/src/core/threading_posix.cpp
 +++ b/src/core/threading_posix.cpp
-@@ -9,7 +9,16 @@
+@@ -9,7 +9,19 @@
  #include <rex/platform.h>
  #include <rex/thread.h>
  
@@ -607,6 +618,9 @@ index 9ac8d15..2051200 100644
 +
 +// Platforms where a thread's name cannot be read back, so the runtime keeps its own copy.
 +#define REX_THREAD_STORES_NAME (REX_PLATFORM_ANDROID || REX_PLATFORM_PS4)
++#if REX_THREAD_STORES_NAME
++#include <rex/string.h>  // copy_truncating
++#endif
 +
 +#if REX_PLATFORM_PS4
 +#include <orbis/libkernel.h>
@@ -616,7 +630,7 @@ index 9ac8d15..2051200 100644
  
  #include <signal.h>
  
-@@ -115,7 +124,7 @@ enum class SignalType {
+@@ -115,7 +127,7 @@ enum class SignalType {
  };
  
  int GetSystemSignal(SignalType num) {
@@ -625,7 +639,7 @@ index 9ac8d15..2051200 100644
    // macOS has no realtime signals (SIGRTMIN..SIGRTMAX); map the runtime's
    // signals onto the two user-defined signals.
    switch (num) {
-@@ -135,7 +144,7 @@ int GetSystemSignal(SignalType num) {
+@@ -135,7 +147,7 @@ int GetSystemSignal(SignalType num) {
  }
  
  SignalType GetSystemSignalType(int num) {
@@ -634,7 +648,7 @@ index 9ac8d15..2051200 100644
    switch (num) {
      case SIGUSR1:
        return SignalType::kThreadSuspend;
-@@ -178,6 +187,8 @@ void EnableAffinityConfiguration() {}
+@@ -178,6 +190,8 @@ void EnableAffinityConfiguration() {}
  uint32_t current_thread_system_id() {
  #if defined(__APPLE__)
    return static_cast<uint32_t>(pthread_mach_thread_np(pthread_self()));
@@ -643,7 +657,7 @@ index 9ac8d15..2051200 100644
  #else
    return static_cast<uint32_t>(syscall(SYS_gettid));
  #endif
-@@ -642,8 +653,8 @@ class PosixCondition<Thread> : public PosixConditionBase {
+@@ -642,8 +656,8 @@ class PosixCondition<Thread> : public PosixConditionBase {
  #else
      sem_init(&suspend_sem_, 0, 0);
  #endif
@@ -654,7 +668,7 @@ index 9ac8d15..2051200 100644
  #endif
    }
    bool Initialize(Thread::CreationParameters params, ThreadStartData* start_data) {
-@@ -688,8 +699,8 @@ class PosixCondition<Thread> : public PosixConditionBase {
+@@ -688,8 +702,8 @@ class PosixCondition<Thread> : public PosixConditionBase {
  #else
      sem_init(&suspend_sem_, 0, 0);
  #endif
@@ -665,7 +679,7 @@ index 9ac8d15..2051200 100644
  #endif
    }
  
-@@ -715,9 +726,12 @@ class PosixCondition<Thread> : public PosixConditionBase {
+@@ -715,9 +729,12 @@ class PosixCondition<Thread> : public PosixConditionBase {
            assert_always();
          }
        } else {
@@ -680,7 +694,7 @@ index 9ac8d15..2051200 100644
  #else
        if (pthread_getname_np(thread_, result.data(), result.size() - 1) != 0) {
          assert_always();
-@@ -736,23 +750,26 @@ class PosixCondition<Thread> : public PosixConditionBase {
+@@ -736,23 +753,26 @@ class PosixCondition<Thread> : public PosixConditionBase {
        if (pthread_equal(thread_, pthread_self())) {
          pthread_setname_np(std::string(name).c_str());
        }
@@ -713,7 +727,7 @@ index 9ac8d15..2051200 100644
    }
  #endif
  
-@@ -764,8 +781,9 @@ class PosixCondition<Thread> : public PosixConditionBase {
+@@ -764,8 +784,9 @@ class PosixCondition<Thread> : public PosixConditionBase {
  
    uint64_t affinity_mask() {
      WaitStarted();
@@ -725,7 +739,7 @@ index 9ac8d15..2051200 100644
      // logical processor as available.
      auto cpu_count = std::min<uint32_t>(logical_processor_count(), 64);
      if (cpu_count == 64) {
-@@ -795,8 +813,8 @@ class PosixCondition<Thread> : public PosixConditionBase {
+@@ -795,8 +816,8 @@ class PosixCondition<Thread> : public PosixConditionBase {
  
    void set_affinity_mask(uint64_t mask) {
      WaitStarted();
@@ -736,7 +750,7 @@ index 9ac8d15..2051200 100644
      // no-op so higher layers can build and run.
      (void)mask;
  #else
-@@ -868,8 +886,8 @@ class PosixCondition<Thread> : public PosixConditionBase {
+@@ -868,8 +889,8 @@ class PosixCondition<Thread> : public PosixConditionBase {
        return;
      }
  
@@ -747,7 +761,7 @@ index 9ac8d15..2051200 100644
      // without the sigval payload.
      int result = pthread_kill(thread_, GetSystemSignal(SignalType::kThreadUserCallback));
  #else
-@@ -1043,11 +1061,11 @@ class PosixCondition<Thread> : public PosixConditionBase {
+@@ -1043,11 +1064,11 @@ class PosixCondition<Thread> : public PosixConditionBase {
    mutable std::condition_variable state_signal_;
    std::deque<std::function<void()>> user_callbacks_;
    std::atomic<bool> has_pending_user_callbacks_{false};
@@ -764,7 +778,7 @@ index 9ac8d15..2051200 100644
  #endif
  };
  
-@@ -1511,12 +1529,14 @@ void Thread::Exit(int exit_code) {
+@@ -1511,12 +1532,14 @@ void Thread::Exit(int exit_code) {
  void set_current_thread_name(const std::string_view name) {
  #if defined(__APPLE__)
    pthread_setname_np(std::string(name).c_str());
