@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(ps4_cxx23_test CXX)
+project(ps4_cxx23_test C CXX)  # C: orbis_compat_verify compiles a C probe
 
 # Builds on a host (checks the test itself) and for the PS4 with toolchain/ps4-cxx23.cmake.
 add_executable(cxx23 main.cpp)
