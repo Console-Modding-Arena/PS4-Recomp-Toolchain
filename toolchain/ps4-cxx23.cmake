@@ -9,6 +9,7 @@
 #   - C++ headers come from PS4_LIBCXX; -nostdinc++ keeps the SDK's libc++ 11 headers out
 #   - our header fixes (orbis-fixinc) sit right after libc++ for C++ and first for C
 #   - __FreeBSD__ undefined, -march=btver2, as libc++ was built
+#   - -nostdlibinc: no fallback to the build machine's /usr/include (-isysroot is Darwin-only)
 #   - links libc++.a (libc++abi inside) + the SDK's libunwind instead of -lc++
 
 foreach(_v ORBIS_KIT_DIR PS4_LIBCXX)
@@ -44,7 +45,7 @@ string(REPLACE "${_old_cxx}" "-nostdinc++ -isystem ${PS4_LIBCXX}/include/c++/v1 
 set(CMAKE_C_FLAGS_INIT "-isystem ${_fixinc} ${CMAKE_C_FLAGS_INIT}")
 set(CMAKE_ASM_FLAGS_INIT "-isystem ${_fixinc} ${CMAKE_ASM_FLAGS_INIT}")
 foreach(_lang C CXX ASM)
-  set(CMAKE_${_lang}_FLAGS_INIT "${CMAKE_${_lang}_FLAGS_INIT} -march=btver2 -U__FreeBSD__")
+  set(CMAKE_${_lang}_FLAGS_INIT "${CMAKE_${_lang}_FLAGS_INIT} -march=btver2 -U__FreeBSD__ -nostdlibinc")
 endforeach()
 
 set(CMAKE_C_STANDARD_LIBRARIES

@@ -25,6 +25,7 @@
 #include <functional>
 #include <locale>
 #include <mutex>
+#include <random>
 #include <print>
 #include <ranges>
 #include <span>
@@ -257,6 +258,13 @@ int main() {
     fs::remove(a, ec);
     fs::remove(b, ec);
     return Result{ok, std::format("copied {} bytes, {} entries listed", back.size(), n)};
+  });
+
+  check("random_device", [] {
+    std::random_device rd;  // libc++ reads /dev/urandom on this platform
+    unsigned a = rd(), b = rd(), c = rd();
+    bool ok = !(a == b && b == c);
+    return Result{ok, std::format("{:08x} {:08x} {:08x}", a, b, c)};
   });
 
   // ---- signals: last, because a wrong number can terminate the process.

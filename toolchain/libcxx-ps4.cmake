@@ -29,8 +29,10 @@ set(CMAKE_BUILD_TYPE Release CACHE STRING "")
 
 # Same target and platform macros as the orbis-porting-kit toolchain file, plus -march for the
 # Jaguar CPU. __FreeBSD__ is undefined: the triple is FreeBSD's but the C library is musl.
-# Include order: our fixes, then orbis-compat's, then the SDK's headers.
-set(_flags "--target=x86_64-pc-freebsd12-elf -march=btver2 -fPIC -funwind-tables -D__PS4__ -DPS4 -DORBIS -D__ORBIS__ -D_BSD_SOURCE=1 -U__FreeBSD__ -isysroot ${_sdk} -isystem ${PS4_FIXINC} -isystem ${_compat}/include -isystem ${_sdk}/include")
+# Include order: our fixes, then orbis-compat's, then the SDK's headers. -nostdlibinc drops the
+# host's /usr/include: -isysroot only applies to Darwin targets, so without it clang falls back to
+# the build machine's Linux headers for anything the SDK lacks (seen: linux/random.h).
+set(_flags "--target=x86_64-pc-freebsd12-elf -march=btver2 -fPIC -funwind-tables -D__PS4__ -DPS4 -DORBIS -D__ORBIS__ -D_BSD_SOURCE=1 -U__FreeBSD__ -nostdlibinc -isysroot ${_sdk} -isystem ${PS4_FIXINC} -isystem ${_compat}/include -isystem ${_sdk}/include")
 set(CMAKE_C_FLAGS "${_flags}" CACHE STRING "")
 set(CMAKE_CXX_FLAGS "${_flags} -nostdinc++" CACHE STRING "")
 set(CMAKE_ASM_FLAGS "${_flags}" CACHE STRING "")
