@@ -114,7 +114,7 @@ void resume_at(void* ctx, uintptr_t rip, long rax) {
 // ---- faults ----
 struct FaultSeen {
   std::atomic<int> signo{0};
-  std::atomic<uintptr_t> rip{0}, rdi{0}, ctx_addr{0}, si_addr{0};
+  std::atomic<uintptr_t> rip{0}, rdi{0}, ctx_addr{0}, info_addr{0};
 } g_fault;
 
 void on_fault(int sig, siginfo_t* si, void* ctx) {
@@ -128,7 +128,7 @@ void on_fault(int sig, siginfo_t* si, void* ctx) {
   g_fault.rip = r.rip;
   g_fault.rdi = r.rdi;
   g_fault.ctx_addr = r.addr;
-  g_fault.si_addr = reinterpret_cast<uintptr_t>(si->si_addr);
+  g_fault.info_addr = reinterpret_cast<uintptr_t>(si->si_addr);
   resume_at(ctx, reinterpret_cast<uintptr_t>(ps4r_fault_resume), kMagic);
 }
 
@@ -136,10 +136,10 @@ Result fault_once(volatile int* page) {
   g_fault.signo = 0;
   long ret = ps4r_fault_probe(page);
   const auto want = reinterpret_cast<uintptr_t>(page);
-  bool ok = ret == kMagic && g_fault.rdi == want && g_fault.si_addr == want && g_fault.ctx_addr == want;
+  bool ok = ret == kMagic && g_fault.rdi == want && g_fault.info_addr == want && g_fault.ctx_addr == want;
   return {ok, std::format("signal {} rip=probe rdi {} si_addr {} context addr {} resumed rax={:#x}",
                           int(g_fault.signo), g_fault.rdi == want ? "ok" : "WRONG",
-                          g_fault.si_addr == want ? "ok" : "WRONG", g_fault.ctx_addr == want ? "ok" : "WRONG",
+                          g_fault.info_addr == want ? "ok" : "WRONG", g_fault.ctx_addr == want ? "ok" : "WRONG",
                           ret)};
 }
 
