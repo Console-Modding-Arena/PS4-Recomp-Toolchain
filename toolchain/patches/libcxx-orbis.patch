@@ -1,0 +1,53 @@
+diff --git a/libcxx/include/__locale_dir/locale_base_api.h b/libcxx/include/__locale_dir/locale_base_api.h
+index 0474c1d..6afc422 100644
+--- a/libcxx/include/__locale_dir/locale_base_api.h
++++ b/libcxx/include/__locale_dir/locale_base_api.h
+@@ -116,7 +116,7 @@
+ #    include <__locale_dir/support/windows.h>
+ #  elif defined(__Fuchsia__)
+ #    include <__locale_dir/support/fuchsia.h>
+-#  elif defined(__linux__)
++#  elif defined(__linux__) || defined(__ORBIS__) // PS4: musl libc behind a FreeBSD target triple
+ #    include <__locale_dir/support/linux.h>
+ #  elif _LIBCPP_LIBC_NEWLIB
+ #    include <__locale_dir/support/newlib.h>
+diff --git a/libcxx/include/__locale_dir/support/linux.h b/libcxx/include/__locale_dir/support/linux.h
+index 1a589be..0440718 100644
+--- a/libcxx/include/__locale_dir/support/linux.h
++++ b/libcxx/include/__locale_dir/support/linux.h
+@@ -29,6 +29,15 @@
+ #  pragma GCC system_header
+ #endif
+ 
++#if defined(__ORBIS__) && !defined(_GNU_SOURCE)
++// PS4: the SDK musl declares the *_l conversions only under _GNU_SOURCE, but libc.a has them.
++extern "C" {
++float strtof_l(const char* __restrict, char** __restrict, locale_t);
++double strtod_l(const char* __restrict, char** __restrict, locale_t);
++long double strtold_l(const char* __restrict, char** __restrict, locale_t);
++}
++#endif
++
+ _LIBCPP_BEGIN_NAMESPACE_STD
+ namespace __locale {
+ 
+diff --git a/libcxx/src/filesystem/operations.cpp b/libcxx/src/filesystem/operations.cpp
+index 745db87..cdaba92 100644
+--- a/libcxx/src/filesystem/operations.cpp
++++ b/libcxx/src/filesystem/operations.cpp
+@@ -41,11 +41,13 @@
+ #include <time.h>
+ 
+ // since Linux 4.5 and FreeBSD 13, but the Linux libc wrapper is only provided by glibc >= 2.27 and musl
+-#if _LIBCPP_GLIBC_PREREQ(2, 27) || _LIBCPP_HAS_MUSL_LIBC || defined(__FreeBSD__)
++#if (_LIBCPP_GLIBC_PREREQ(2, 27) || _LIBCPP_HAS_MUSL_LIBC || defined(__FreeBSD__)) && !defined(__ORBIS__) // PS4: no copy_file_range
+ #  define _LIBCPP_FILESYSTEM_USE_COPY_FILE_RANGE
+ #endif
+ 
+-#if __has_include(<sys/sendfile.h>)
++#if defined(__ORBIS__) // PS4: musl's Linux sendfile header over a FreeBSD kernel
++#  define _LIBCPP_FILESYSTEM_USE_FSTREAM
++#elif __has_include(<sys/sendfile.h>)
+ #  include <sys/sendfile.h>
+ #  define _LIBCPP_FILESYSTEM_USE_SENDFILE
+ #elif defined(__APPLE__) || __has_include(<copyfile.h>)

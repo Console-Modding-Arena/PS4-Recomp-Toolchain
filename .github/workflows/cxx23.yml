@@ -1,0 +1,106 @@
+# Go/no-go for C++23 on the PS4: build libc++ 22 for Orbis, build tests/cxx23 against it and
+# package it. The same test runs on Linux first, so a failure on the console is the platform's,
+# not the test's. On the console the results land in /data/ps4-recomp-test/cxx23.txt.
+name: cxx23
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+env:
+  LLVM_VERSION: 22.1.8
+  # sha256 of llvm-project-22.1.8.src.tar.xz from the llvm/llvm-project GitHub release.
+  LLVM_SRC_SHA256: 922f1817a0df7b1489272d18134ee0087a8b068828f87ac63b9861b1a9965888
+
+jobs:
+  host:
+    name: test on Linux (checks the test itself)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/clang22
+        with:
+          host-libcxx: "true"
+      - name: Build and run
+        run: |
+          set -euo pipefail
+          cmake -S tests/cxx23 -B build-host -G Ninja \
+            -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_CXX_FLAGS="-stdlib=libc++ -Wall -Wextra -Werror" \
+            -DCMAKE_EXE_LINKER_FLAGS="-stdlib=libc++"
+          cmake --build build-host
+          ./build-host/cxx23
+
+  ps4:
+    name: build for PS4
+    needs: host
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/clang22
+      - id: env
+        uses: ./.github/actions/ps4-env
+
+      # Rebuilt only when LLVM, our patches/fixes/scripts or the SDK pins change.
+      - id: cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/libcxx-ps4
+          key: libcxx-ps4-${{ env.LLVM_VERSION }}-${{ steps.env.outputs.pins }}-${{ hashFiles('toolchain/**', 'scripts/build-libcxx.sh', 'scripts/gen-math-h.py') }}
+
+      - name: Build libc++ ${{ env.LLVM_VERSION }} for the PS4
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          t="llvm-project-$LLVM_VERSION.src.tar.xz"
+          curl -sSfL --retry 3 -o "$RUNNER_TEMP/$t" \
+            "https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_VERSION/$t"
+          echo "$LLVM_SRC_SHA256  $RUNNER_TEMP/$t" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/llvm"
+          # Only what a runtimes build reads, not the whole monorepo.
+          tar xJf "$RUNNER_TEMP/$t" -C "$RUNNER_TEMP/llvm" --strip-components=1 \
+            "llvm-project-$LLVM_VERSION.src/"{runtimes,libcxx,libcxxabi,libc,cmake,llvm/cmake,llvm/utils}
+          scripts/build-libcxx.sh "$RUNNER_TEMP/llvm" "$RUNNER_TEMP/libcxx-ps4"
+
+      - name: Build the test for the PS4
+        run: |
+          set -euo pipefail
+          cmake -S tests/cxx23 -B build-ps4 -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$GITHUB_WORKSPACE/toolchain/ps4-cxx23.cmake" \
+            -DORBIS_KIT_DIR="$ORBIS_KIT_DIR" \
+            -DPS4_LIBCXX="$RUNNER_TEMP/libcxx-ps4" \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+          cmake --build build-ps4 -v | tail -3
+
+      # The old libc++ 11 must not leak in: not its headers, not its library. And the binary must
+      # carry code that only libc++ 22 has (std::print's terminal check).
+      - name: No libc++ 11 in the build
+        run: |
+          set -euo pipefail
+          sdk_cxx="$OO_PS4_TOOLCHAIN/include/c++/v1"
+          if grep -q -- "$sdk_cxx" build-ps4/compile_commands.json; then
+            echo "!! compile uses the SDK's libc++ 11 headers ($sdk_cxx)" >&2; exit 1
+          fi
+          if grep -qE -- '(^|\s)-lc\+\+(\s|$)|lib/libc\+\+\.a' <(grep -h 'LINK_LIBRARIES\|LINK_FLAGS' build-ps4/build.ninja | grep -v "$RUNNER_TEMP/libcxx-ps4"); then
+            echo "!! link pulls in the SDK's libc++" >&2; exit 1
+          fi
+          elf="$(find build-ps4 -name 'cxx23' -type f -o -name 'cxx23.elf' -type f | head -1)"
+          [ -n "$elf" ] || { echo "!! no linked ELF found" >&2; exit 1; }
+          llvm-nm -C "$elf" | grep -q '__is_posix_terminal' \
+            || { echo "!! $elf has no libc++ 22 print support linked" >&2; exit 1; }
+          echo "OK: $elf built against libc++ $LLVM_VERSION only"
+
+      - id: pkg
+        uses: ./.github/actions/ps4-package
+        with:
+          eboot: build-ps4/eboot.bin
+          title-id: CMAR00002
+          title: Recomp C++23 Test
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cxx23-ps4
+          path: ${{ steps.pkg.outputs.pkg }}
+          if-no-files-found: error

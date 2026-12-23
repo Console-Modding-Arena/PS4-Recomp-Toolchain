@@ -1,20 +1,13 @@
 # Go/no-go for the PS4 toolchain: build the orbis-porting-kit triangle (OpenOrbis + Mesa RADV
 # Vulkan) and package it as a .pkg to install on a GoldHEN console. A triangle on the TV means the
 # toolchain, the Vulkan driver and video out all work, which is what the recomp renderer needs.
+# Result on hardware (PS4 FW 9.00, 2026-12-23): GO. Crashes on close (the demo has no clean exit).
 name: triangle
 
 on:
   push:
   pull_request:
   workflow_dispatch:
-
-# Pinned to the last orbis-porting-kit commit whose own CI passed, and the overlay/Mesa pair its
-# CI used. SHAs only: the setup action's cache key is these values verbatim.
-env:
-  KIT_REF: 4561dbda4fee2d1fa9e9c47fdba59940a4daa5c3
-  ORBIS_COMPAT_REF: 6af90a8600464af4e29b384a9533e8284c14c625
-  MESA_RELEASE: orbis-mesa-4c934ebf9cda
-  TITLE_ID: CMAR00001
 
 jobs:
   triangle:
@@ -23,74 +16,34 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/checkout@v4
-        with:
-          repository: orbis-ports/orbis-porting-kit
-          ref: ${{ env.KIT_REF }}
-          path: .orbis-kit
-
       - name: glslang (the triangle's shaders are compiled to SPIR-V on the host)
         run: |
           set -euo pipefail
           sudo apt-get update -y -o Acquire::Retries=3
           sudo apt-get install -y -o Acquire::Retries=3 glslang-tools
 
-      - name: OpenOrbis SDK, orbis-compat and Mesa RADV
-        uses: ./.orbis-kit/.github/actions/setup-orbis
-        with:
-          orbis-compat-ref: ${{ env.ORBIS_COMPAT_REF }}
-          mesa-release: ${{ env.MESA_RELEASE }}
+      - uses: ./.github/actions/ps4-env
 
       - name: Build
         run: |
           set -euo pipefail
-          kit="$GITHUB_WORKSPACE/.orbis-kit"
           # Mesa paths must be -D flags: the kit's vkloader reads CMake variables, not the env.
-          cmake -S "$kit/examples/triangle" -B build -G Ninja \
-            -DCMAKE_TOOLCHAIN_FILE="$kit/cmake/ps4-openorbis.cmake" \
-            -DORBIS_KIT_DIR="$kit" \
+          cmake -S "$ORBIS_KIT_DIR/examples/triangle" -B build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ORBIS_KIT_DIR/cmake/ps4-openorbis.cmake" \
+            -DORBIS_KIT_DIR="$ORBIS_KIT_DIR" \
             -DORBIS_MESA_SRC="$ORBIS_MESA_SRC" \
             -DORBIS_MESA_BUILD="$ORBIS_MESA_BUILD"
           cmake --build build
 
-      # Check the file, not the exit code: create-fself has exited 0 with no output before.
-      - name: The eboot exists
-        id: eboot
-        run: |
-          set -euo pipefail
-          e="$(find build -name eboot.bin | head -1)"
-          [ -n "$e" ] && [ -s "$e" ] || { echo "!! no eboot.bin produced" >&2; exit 1; }
-          ls -l "$e"
-          echo "path=$e" >> "$GITHUB_OUTPUT"
-
-      # PkgTool needs OpenSSL 1.1. make-pkg.sh scrapes security.ubuntu.com for it, which 403s on
-      # GitHub runners, so fetch one pinned .deb from the Azure mirror and check Ubuntu's SHA256.
-      - name: OpenSSL 1.1 for PkgTool
-        run: |
-          set -euo pipefail
-          deb=libssl1.1_1.1.1f-1ubuntu2.24_amd64.deb
-          curl -sSfL --retry 3 -o "$RUNNER_TEMP/libssl.deb" \
-            "http://azure.archive.ubuntu.com/ubuntu/pool/main/o/openssl/$deb"
-          echo "7cf39d70a639017d1dd7c8d36daa2258063608688e449fddf40ffdd46f992a78  $RUNNER_TEMP/libssl.deb" | sha256sum -c -
-          dpkg-deb -x "$RUNNER_TEMP/libssl.deb" "$RUNNER_TEMP/ssl"
-          echo "PS4_PKGTOOL_OPENSSL_LIB=$RUNNER_TEMP/ssl/usr/lib/x86_64-linux-gnu" >> "$GITHUB_ENV"
-
-      - name: Package
-        run: |
-          set -euo pipefail
-          "$GITHUB_WORKSPACE/.orbis-kit/scripts/ps4/make-pkg.sh" \
-            --eboot "${{ steps.eboot.outputs.path }}" \
-            --out-dir "$RUNNER_TEMP/pkg" \
-            --title-id "$TITLE_ID" \
-            --title "Recomp Toolchain Triangle"
-          p="$(find "$RUNNER_TEMP/pkg" -name '*.pkg' | head -1)"
-          [ -n "$p" ] && [ -s "$p" ] || { echo "!! make-pkg.sh produced no .pkg" >&2; exit 1; }
-          ls -l "$p"
+      - id: pkg
+        uses: ./.github/actions/ps4-package
+        with:
+          eboot: build/eboot.bin
+          title-id: CMAR00001
+          title: Recomp Toolchain Triangle
 
       - uses: actions/upload-artifact@v4
         with:
           name: triangle-ps4
-          path: |
-            ${{ steps.eboot.outputs.path }}
-            ${{ runner.temp }}/pkg/*.pkg
+          path: ${{ steps.pkg.outputs.pkg }}
           if-no-files-found: error

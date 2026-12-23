@@ -1,0 +1,32 @@
+# The pinned PS4 environment, in one place: the orbis-porting-kit checkout (toolchain file,
+# vkloader, packaging scripts) and its setup-orbis action (OpenOrbis SDK, orbis-compat, Mesa RADV).
+# Pinned to the last kit commit whose own CI passed, with the overlay/Mesa pair that CI used.
+# SHAs only: setup-orbis uses these values verbatim as cache keys.
+name: ps4-env
+description: Pinned OpenOrbis SDK + orbis-compat + Mesa RADV + orbis-porting-kit at .orbis-kit
+
+outputs:
+  kit-dir:
+    description: The orbis-porting-kit checkout.
+    value: ${{ github.workspace }}/.orbis-kit
+  pins:
+    description: One string naming every pin, for cache keys of things built against them.
+    value: kit-4561dbda4fee2d1fa9e9c47fdba59940a4daa5c3_compat-6af90a8600464af4e29b384a9533e8284c14c625_orbis-mesa-4c934ebf9cda_oo-v0.5.4
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@v4
+      with:
+        repository: orbis-ports/orbis-porting-kit
+        ref: 4561dbda4fee2d1fa9e9c47fdba59940a4daa5c3
+        path: .orbis-kit
+
+    - uses: orbis-ports/orbis-porting-kit/.github/actions/setup-orbis@4561dbda4fee2d1fa9e9c47fdba59940a4daa5c3
+      with:
+        sdk-tag: v0.5.4
+        orbis-compat-ref: 6af90a8600464af4e29b384a9533e8284c14c625
+        mesa-release: orbis-mesa-4c934ebf9cda
+
+    - shell: bash
+      run: echo "ORBIS_KIT_DIR=$GITHUB_WORKSPACE/.orbis-kit" >> "$GITHUB_ENV"

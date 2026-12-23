@@ -1,0 +1,29 @@
+# clang/lld/llvm 22 from apt.llvm.org, first on PATH. libc++ 22 must be built by clang 22, and
+# the PS4 build uses the same compiler so headers and compiler agree.
+name: clang22
+description: Install LLVM 22 from apt.llvm.org and put it first on PATH
+
+inputs:
+  host-libcxx:
+    description: Also install the host libc++ 22 (for building and running tests on Linux).
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        HOST_LIBCXX: ${{ inputs.host-libcxx }}
+      run: |
+        set -euo pipefail
+        codename="$(. /etc/os-release && echo "$VERSION_CODENAME")"
+        curl -sSfL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
+        echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/$codename/ llvm-toolchain-$codename-22 main" \
+          | sudo tee /etc/apt/sources.list.d/llvm-22.list >/dev/null
+        sudo apt-get update -y -o Acquire::Retries=3
+        pkgs="clang-22 lld-22 llvm-22"
+        [ "$HOST_LIBCXX" = "true" ] && pkgs="$pkgs libc++-22-dev libc++abi-22-dev"
+        sudo apt-get install -y -o Acquire::Retries=3 --no-install-recommends $pkgs
+        echo "/usr/lib/llvm-22/bin" >> "$GITHUB_PATH"
+        /usr/lib/llvm-22/bin/clang --version | head -1

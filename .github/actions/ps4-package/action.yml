@@ -1,0 +1,57 @@
+# eboot.bin -> installable .pkg with the kit's make-pkg.sh. Run after ps4-env.
+name: ps4-package
+description: Package an eboot.bin as a PS4 .pkg and check one came out
+
+inputs:
+  eboot:
+    description: Path to eboot.bin.
+    required: true
+  title-id:
+    description: Nine characters, e.g. CMAR00001.
+    required: true
+  title:
+    description: The name the console shows.
+    required: true
+
+outputs:
+  pkg:
+    description: Path to the .pkg.
+    value: ${{ steps.pkg.outputs.pkg }}
+
+runs:
+  using: composite
+  steps:
+    # PkgTool needs OpenSSL 1.1. make-pkg.sh scrapes security.ubuntu.com for it, which 403s on
+    # GitHub runners, so fetch one pinned .deb from the Azure mirror and check Ubuntu's SHA256.
+    - name: OpenSSL 1.1 for PkgTool
+      shell: bash
+      run: |
+        set -euo pipefail
+        dir="$RUNNER_TEMP/ssl/usr/lib/x86_64-linux-gnu"
+        if [ ! -e "$dir/libssl.so.1.1" ]; then
+          deb=libssl1.1_1.1.1f-1ubuntu2.24_amd64.deb
+          curl -sSfL --retry 3 -o "$RUNNER_TEMP/libssl.deb" \
+            "http://azure.archive.ubuntu.com/ubuntu/pool/main/o/openssl/$deb"
+          echo "7cf39d70a639017d1dd7c8d36daa2258063608688e449fddf40ffdd46f992a78  $RUNNER_TEMP/libssl.deb" | sha256sum -c -
+          dpkg-deb -x "$RUNNER_TEMP/libssl.deb" "$RUNNER_TEMP/ssl"
+        fi
+        echo "PS4_PKGTOOL_OPENSSL_LIB=$dir" >> "$GITHUB_ENV"
+
+    # Check the file, not the exit code: make-pkg.sh has exited 0 with no output before.
+    - name: Package
+      id: pkg
+      shell: bash
+      env:
+        EBOOT: ${{ inputs.eboot }}
+        TITLE_ID: ${{ inputs.title-id }}
+        TITLE: ${{ inputs.title }}
+      run: |
+        set -euo pipefail
+        [ -s "$EBOOT" ] || { echo "!! no eboot at $EBOOT" >&2; exit 1; }
+        out="$RUNNER_TEMP/pkg-$TITLE_ID"
+        "$GITHUB_WORKSPACE/.orbis-kit/scripts/ps4/make-pkg.sh" \
+          --eboot "$EBOOT" --out-dir "$out" --title-id "$TITLE_ID" --title "$TITLE"
+        p="$(find "$out" -name "IV0000-$TITLE_ID*.pkg" | head -1)"
+        [ -n "$p" ] && [ -s "$p" ] || { echo "!! make-pkg.sh produced no .pkg" >&2; exit 1; }
+        ls -l "$p"
+        echo "pkg=$p" >> "$GITHUB_OUTPUT"
