@@ -63,6 +63,18 @@ jobs:
           ls -l "$e"
           echo "path=$e" >> "$GITHUB_OUTPUT"
 
+      # PkgTool needs OpenSSL 1.1. make-pkg.sh scrapes security.ubuntu.com for it, which 403s on
+      # GitHub runners, so fetch one pinned .deb from the Azure mirror and check Ubuntu's SHA256.
+      - name: OpenSSL 1.1 for PkgTool
+        run: |
+          set -euo pipefail
+          deb=libssl1.1_1.1.1f-1ubuntu2.24_amd64.deb
+          curl -sSfL --retry 3 -o "$RUNNER_TEMP/libssl.deb" \
+            "http://azure.archive.ubuntu.com/ubuntu/pool/main/o/openssl/$deb"
+          echo "7cf39d70a639017d1dd7c8d36daa2258063608688e449fddf40ffdd46f992a78  $RUNNER_TEMP/libssl.deb" | sha256sum -c -
+          dpkg-deb -x "$RUNNER_TEMP/libssl.deb" "$RUNNER_TEMP/ssl"
+          echo "PS4_PKGTOOL_OPENSSL_LIB=$RUNNER_TEMP/ssl/usr/lib/x86_64-linux-gnu" >> "$GITHUB_ENV"
+
       - name: Package
         run: |
           set -euo pipefail
