@@ -48,8 +48,8 @@ jobs:
         run: |
           set -euo pipefail
           # Inside this checkout git apply writes from the repository root, hence --directory.
-          git apply --directory=.ps4hdr --include='.ps4hdr/src/core/freebsd_ucontext.h' rexglue/patches/*.patch
-          grep -q 'struct Ucontext' .ps4hdr/src/core/freebsd_ucontext.h
+          git apply --directory=.ps4hdr --include='.ps4hdr/include/rex/platform/freebsd_ucontext.h' rexglue/patches/*.patch
+          grep -q 'struct Ucontext' .ps4hdr/include/rex/platform/freebsd_ucontext.h
       - uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915  # v1.6.1
         with:
           release: ${{ matrix.release }}
@@ -58,5 +58,5 @@ jobs:
             set -eu
             freebsd-version; c++ --version | head -1
             sh scripts/check-fixinc-signals.sh toolchain/fixinc cc
-            c++ -std=c++2b -Wall -Wextra -Werror -I.ps4hdr tests/platform/main.cpp -o platform -lpthread
+            c++ -std=c++2b -Wall -Wextra -Werror -I.ps4hdr/include tests/platform/main.cpp -o platform -lpthread
             ./platform

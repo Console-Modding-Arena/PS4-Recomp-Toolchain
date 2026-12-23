@@ -41,7 +41,7 @@
 #define PLATFORM_LINUX_CONTEXT 0
 // The layout ReXGlue's PS4 patch uses (rexglue/patches); on real FreeBSD it is checked against the
 // system's own ucontext_t below, and used for the fiber check so the real libc reads our struct.
-#include "src/core/freebsd_ucontext.h"
+#include <rex/platform/freebsd_ucontext.h>
 namespace bsd = rex::arch::freebsd;
 #else
 #error unsupported platform
