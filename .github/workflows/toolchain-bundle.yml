@@ -1,0 +1,63 @@
+# The pinned PS4 toolchain exactly as CI uses it (OpenOrbis SDK, orbis-compat, Mesa RADV, the kit,
+# our libc++), packed as one artifact so a build machine that must not run in CI (it compiles
+# game-derived code) uses the same bits. Unpack anywhere, then: . <dir>/env.sh
+name: toolchain-bundle
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - toolchain/**
+      - scripts/**
+      - .github/actions/**
+      - .github/workflows/toolchain-bundle.yml
+
+jobs:
+  bundle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/clang22
+      - id: env
+        uses: ./.github/actions/ps4-env
+      - uses: ./.github/actions/libcxx-ps4
+        with:
+          pins: ${{ steps.env.outputs.pins }}
+
+      - name: Pack
+        env:
+          PINS: ${{ steps.env.outputs.pins }}
+        run: |
+          set -euo pipefail
+          b="$RUNNER_TEMP/ps4-toolchain"
+          rm -rf "$b" && mkdir -p "$b"
+          cp -a "$OO_PS4_TOOLCHAIN" "$b/sdk"
+          cp -a "$ORBIS_COMPAT_DIR" "$b/orbis-compat" && rm -rf "$b/orbis-compat/.git"
+          cp -a "$ORBIS_MESA_SRC" "$b/mesa"
+          cp -a "$ORBIS_KIT_DIR" "$b/kit" && rm -rf "$b/kit/.git"
+          cp -a "$PS4_LIBCXX" "$b/libcxx"
+          [ -f "$b/orbis-compat/build/liborbis-compat.a" ] || { echo "!! no liborbis-compat.a" >&2; exit 1; }
+          [ -f "$b/mesa/build-orbis/src/amd/vulkan/libvulkan_radeon.a" ] || { echo "!! no RADV archive" >&2; exit 1; }
+          cat > "$b/env.sh" <<'SH'
+          # Source me: points the PS4 build at this bundle, wherever it was unpacked.
+          _b="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+          export OO_PS4_TOOLCHAIN="$_b/sdk" ORBIS_COMPAT_DIR="$_b/orbis-compat" ORBIS_KIT_DIR="$_b/kit"
+          export ORBIS_MESA_SRC="$_b/mesa" ORBIS_MESA_BUILD="$_b/mesa/build-orbis" PS4_LIBCXX="$_b/libcxx"
+          export PATH="/usr/lib/llvm-22/bin:$PATH"
+          unset _b
+          SH
+          sed -i 's/^          //' "$b/env.sh"
+          { echo "pins=$PINS"; echo "toolchain-commit=$GITHUB_SHA"; } > "$b/BUNDLE.txt"
+          tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/ps4-toolchain.tar.gz" ps4-toolchain
+          ( cd "$RUNNER_TEMP" && sha256sum ps4-toolchain.tar.gz > ps4-toolchain.tar.gz.sha256 && cat ps4-toolchain.tar.gz.sha256 )
+          du -h "$RUNNER_TEMP/ps4-toolchain.tar.gz"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ps4-toolchain
+          path: |
+            ${{ runner.temp }}/ps4-toolchain.tar.gz
+            ${{ runner.temp }}/ps4-toolchain.tar.gz.sha256
+          compression-level: 0
+          retention-days: 30
