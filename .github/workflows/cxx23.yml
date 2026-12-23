@@ -88,7 +88,8 @@ jobs:
           fi
           elf="$(find build-ps4 -name 'cxx23' -type f -o -name 'cxx23.elf' -type f | head -1)"
           [ -n "$elf" ] || { echo "!! no linked ELF found" >&2; exit 1; }
-          llvm-nm -C "$elf" | grep -q '__is_posix_terminal' \
+          llvm-nm -C "$elf" > "$RUNNER_TEMP/cxx23.syms"  # to a file: grep -q + pipefail breaks the pipe
+          grep -q '__is_posix_terminal' "$RUNNER_TEMP/cxx23.syms" \
             || { echo "!! $elf has no libc++ 22 print support linked" >&2; exit 1; }
           echo "OK: $elf built against libc++ $LLVM_VERSION only"
 
