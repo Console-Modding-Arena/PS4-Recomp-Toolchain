@@ -1,0 +1,72 @@
+# Piece 4a: the ReXGlue runtime's platform layer (rexcore) compiles for the PS4.
+# Vanilla ReXGlue v0.10.0 (BSD-3) + rexglue/patches, built in core-only mode with our C++23
+# toolchain. Every compile error is collected in one run (ninja -k 0) and uploaded as a log.
+name: rexglue-core
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+env:
+  REXGLUE_REF: v0.10.0
+  # Only what a core-only build reads (see the REXGLUE_CORE_ONLY list in thirdparty/CMakeLists.txt).
+  REXGLUE_SUBMODULES: cli11 libmspack o1heap tomlplusplus simde xxHash spdlog fmt utfcpp
+
+jobs:
+  core:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/clang22
+      - id: env
+        uses: ./.github/actions/ps4-env
+      - uses: ./.github/actions/libcxx-ps4
+        with:
+          pins: ${{ steps.env.outputs.pins }}
+
+      - uses: actions/checkout@v4
+        with:
+          repository: rexglue/rexglue-sdk
+          ref: ${{ env.REXGLUE_REF }}
+          path: .rexglue
+
+      - name: Submodules and patches
+        run: |
+          set -euo pipefail
+          cd .rexglue
+          for m in $REXGLUE_SUBMODULES; do
+            git submodule update --init --depth 1 "thirdparty/$m"
+          done
+          cd ..
+          scripts/apply-patches.sh .rexglue rexglue/patches
+
+      - name: Configure
+        run: |
+          set -euo pipefail
+          cmake -S .rexglue -B build-rex -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$GITHUB_WORKSPACE/toolchain/ps4-cxx23.cmake" \
+            -DORBIS_KIT_DIR="$ORBIS_KIT_DIR" \
+            -DPS4_LIBCXX="$PS4_LIBCXX" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DREXGLUE_CORE_ONLY=ON \
+            -DREXGLUE_ENABLE_TRACY=OFF \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+
+      - name: Build rexcore (all errors in one pass)
+        run: |
+          set -uo pipefail
+          ninja -C build-rex -k 0 rexcore > build-rex/rexcore-build.log 2>&1
+          rc=$?
+          grep -E 'error:' build-rex/rexcore-build.log | sort | uniq -c | sort -rn | head -60 || true
+          echo "errors: $(grep -c 'error:' build-rex/rexcore-build.log || true)"
+          tail -5 build-rex/rexcore-build.log
+          exit $rc
+
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rexcore-build-log
+          path: build-rex/rexcore-build.log
+          if-no-files-found: ignore

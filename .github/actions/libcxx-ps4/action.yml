@@ -1,0 +1,43 @@
+# libc++ 22 for the PS4, built once and cached. Run after clang22 and ps4-env. Exports PS4_LIBCXX.
+# Rebuilt only when LLVM, our patches/fixes/scripts or the SDK pins change.
+name: libcxx-ps4
+description: Build (or restore) libc++ 22 for the PS4 and export PS4_LIBCXX
+
+inputs:
+  pins:
+    description: ps4-env's pins output, so the cache follows the SDK it was built against.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - id: cache
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/libcxx-ps4
+        key: libcxx-ps4-22.1.8-${{ inputs.pins }}-${{ hashFiles('toolchain/**', 'scripts/build-libcxx.sh', 'scripts/gen-math-h.py', 'scripts/apply-patches.sh') }}
+
+    - name: Build libc++ 22.1.8 for the PS4
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        LLVM_VERSION: 22.1.8
+        # sha256 of llvm-project-22.1.8.src.tar.xz from the llvm/llvm-project GitHub release.
+        LLVM_SRC_SHA256: 922f1817a0df7b1489272d18134ee0087a8b068828f87ac63b9861b1a9965888
+      run: |
+        set -euo pipefail
+        t="llvm-project-$LLVM_VERSION.src.tar.xz"
+        curl -sSfL --retry 3 -o "$RUNNER_TEMP/$t" \
+          "https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_VERSION/$t"
+        echo "$LLVM_SRC_SHA256  $RUNNER_TEMP/$t" | sha256sum -c -
+        mkdir -p "$RUNNER_TEMP/llvm"
+        # Only what a runtimes build reads, not the whole monorepo.
+        tar xJf "$RUNNER_TEMP/$t" -C "$RUNNER_TEMP/llvm" --strip-components=1 \
+          "llvm-project-$LLVM_VERSION.src/"{runtimes,libcxx,libcxxabi,libc,cmake,llvm/cmake,llvm/utils}
+        scripts/build-libcxx.sh "$RUNNER_TEMP/llvm" "$RUNNER_TEMP/libcxx-ps4"
+
+    - shell: bash
+      run: |
+        set -euo pipefail
+        [ -s "$RUNNER_TEMP/libcxx-ps4/lib/libc++.a" ] || { echo "!! no libc++.a after restore/build" >&2; exit 1; }
+        echo "PS4_LIBCXX=$RUNNER_TEMP/libcxx-ps4" >> "$GITHUB_ENV"

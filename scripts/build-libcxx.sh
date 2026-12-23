@@ -27,17 +27,7 @@ for t in clang clang++ llvm-ar llvm-nm; do command -v "$t" >/dev/null || die "$t
 major="$(clang --version | sed -nE 's/.*clang version ([0-9]+)\..*/\1/p' | head -1)"
 [[ "$major" == "$want_major" ]] || die "clang is version '${major:-unknown}', need $want_major"
 
-# Patches: check first, so a patch that no longer fits fails here instead of half-applying.
-# A stamp makes reruns on the same tree a no-op rather than a failure.
-stamp="$src/.ps4-recomp-patched"
-if [[ ! -f "$stamp" ]]; then
-  for p in "$here"/toolchain/patches/*.patch; do
-    (cd "$src" && git apply --check "$p") || die "patch $(basename "$p") does not apply to $src"
-    (cd "$src" && git apply "$p")
-    echo "applied $(basename "$p")"
-  done
-  touch "$stamp"
-fi
+"$here/scripts/apply-patches.sh" "$src" "$here/toolchain/patches"
 
 fixinc="$prefix/include/orbis-fixinc"
 rm -rf "$fixinc"; mkdir -p "$fixinc"

@@ -1,0 +1,106 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 9b3cdf5..7e3ff1c 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -22,6 +22,9 @@ option(REXGLUE_BUILD_TESTS       "Build PPC instruction and unit tests" OFF)
+ option(REXGLUE_ENABLE_SANITIZERS "Enable UndefinedBehaviorSanitizer" OFF)
+ option(REXGLUE_ENABLE_FIDELITYFX "Enable optional AMD FidelityFX integration (experimental)" OFF)
+ option(REXGLUE_ENABLE_TRACY                "Enable Tracy profiler integration" ON)
++# PS4 port: build only the platform layer (rexcore) and its dependencies, while the rest of the
++# runtime is being ported. No graphics backend is needed in this mode.
++option(REXGLUE_CORE_ONLY "Build only rexcore and its dependencies" OFF)
+ option(REXGLUE_ENABLE_PERF_COUNTERS        "Enable lightweight perf counter registry and overlay" ON)
+ # Propagate profiling defines globally (compiled out in Release)
+ if(REXGLUE_ENABLE_TRACY)
+@@ -42,7 +45,10 @@ else()
+     option(REXGLUE_USE_VULKAN "Enable Vulkan graphics backend" ON)
+ endif()
+ 
+-if(NOT REXGLUE_USE_D3D12 AND NOT REXGLUE_USE_VULKAN)
++if(REXGLUE_CORE_ONLY)
++    set(REXGLUE_USE_D3D12 OFF)
++    set(REXGLUE_USE_VULKAN OFF)
++elseif(NOT REXGLUE_USE_D3D12 AND NOT REXGLUE_USE_VULKAN)
+     message(FATAL_ERROR "At least one graphics backend must be enabled (REXGLUE_USE_D3D12 or REXGLUE_USE_VULKAN)")
+ endif()
+ 
+@@ -149,7 +155,11 @@ if(APPLE AND CMAKE_OSX_ARCHITECTURES)
+     list(GET CMAKE_OSX_ARCHITECTURES 0 REX_TARGET_PROCESSOR)
+ endif()
+ 
+-if(WIN32)
++# PS4: the OpenOrbis toolchain file sets PS4 (CMAKE_SYSTEM_NAME is Generic, so not UNIX).
++if(PS4)
++    set(REX_PLATFORM "ps4-amd64")
++    add_compile_definitions(REX_PLATFORM_PS4=1)
++elseif(WIN32)
+     if(REX_TARGET_PROCESSOR MATCHES "AMD64|x86_64")
+         set(REX_PLATFORM "win-amd64")
+     elseif(REX_TARGET_PROCESSOR MATCHES "aarch64|ARM64|arm64")
+@@ -252,6 +262,7 @@ add_compile_options(
+ include_directories(${REXGLUE_ROOT}/include)
+ 
+ add_subdirectory(src/core)
++if(NOT REXGLUE_CORE_ONLY)
+ add_subdirectory(src/filesystem)
+ add_subdirectory(src/ui)
+ add_subdirectory(src/input)
+@@ -269,6 +280,7 @@ if(REXGLUE_BUILD_TESTS)
+ endif()
+ 
+ include(cmake/rexglue_link_audit.cmake)
++endif() # NOT REXGLUE_CORE_ONLY
+ 
+ # Print configuration summary
+ message(STATUS "===========================================")
+@@ -286,7 +298,9 @@ message(STATUS "  Perf Counters: ${REXGLUE_ENABLE_PERF_COUNTERS}")
+ message(STATUS "===========================================")
+ 
+ # SDK install/export rules (skipped when consumed as a subdirectory)
+-if(PROJECT_IS_TOP_LEVEL)
++if(REXGLUE_CORE_ONLY)
++    # nothing to install or export yet
++elseif(PROJECT_IS_TOP_LEVEL)
+     include(cmake/rexglue_devenv.cmake)
+     include(cmake/rexglue_install.cmake)
+ else()
+diff --git a/src/core/CMakeLists.txt b/src/core/CMakeLists.txt
+index 1ddafd0..db33247 100644
+--- a/src/core/CMakeLists.txt
++++ b/src/core/CMakeLists.txt
+@@ -53,7 +53,7 @@ if(WIN32)
+         threading_win.cpp
+     )
+     target_compile_definitions(rexcore PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
+-elseif(UNIX)
++elseif(UNIX OR PS4)
+     # Linux and macOS/Darwin share the POSIX sources; Darwin-specific behavior
+     # is selected inside them with #if defined(__APPLE__).
+     target_sources(rexcore PRIVATE
+diff --git a/thirdparty/CMakeLists.txt b/thirdparty/CMakeLists.txt
+index f102b56..28d1dd7 100644
+--- a/thirdparty/CMakeLists.txt
++++ b/thirdparty/CMakeLists.txt
+@@ -44,6 +44,10 @@ set(REQUIRED_SUBMODULES
+     sdl3
+ )
+ 
++if(REXGLUE_CORE_ONLY)
++    set(REQUIRED_SUBMODULES cli11 libmspack o1heap tomlplusplus simde xxHash spdlog fmt utfcpp)
++endif()
++
+ if(REXGLUE_USE_VULKAN)
+     list(APPEND REQUIRED_SUBMODULES
+         vulkan-headers vulkan-memory-allocator
+@@ -185,6 +189,11 @@ target_compile_options(spdlog PRIVATE -w)
+ #=============================================================================
+ add_subdirectory(utfcpp)
+ 
++# PS4 port, core-only build: nothing below is needed by rexcore.
++if(REXGLUE_CORE_ONLY)
++    return()
++endif()
++
+ #=============================================================================
+ # Vulkan dependencies (only when Vulkan backend is enabled)
+ #=============================================================================

@@ -8,11 +8,6 @@ on:
   pull_request:
   workflow_dispatch:
 
-env:
-  LLVM_VERSION: 22.1.8
-  # sha256 of llvm-project-22.1.8.src.tar.xz from the llvm/llvm-project GitHub release.
-  LLVM_SRC_SHA256: 922f1817a0df7b1489272d18134ee0087a8b068828f87ac63b9861b1a9965888
-
 jobs:
   host:
     name: test on Linux (checks the test itself)
@@ -43,26 +38,9 @@ jobs:
       - id: env
         uses: ./.github/actions/ps4-env
 
-      # Rebuilt only when LLVM, our patches/fixes/scripts or the SDK pins change.
-      - id: cache
-        uses: actions/cache@v4
+      - uses: ./.github/actions/libcxx-ps4
         with:
-          path: ${{ runner.temp }}/libcxx-ps4
-          key: libcxx-ps4-${{ env.LLVM_VERSION }}-${{ steps.env.outputs.pins }}-${{ hashFiles('toolchain/**', 'scripts/build-libcxx.sh', 'scripts/gen-math-h.py') }}
-
-      - name: Build libc++ ${{ env.LLVM_VERSION }} for the PS4
-        if: steps.cache.outputs.cache-hit != 'true'
-        run: |
-          set -euo pipefail
-          t="llvm-project-$LLVM_VERSION.src.tar.xz"
-          curl -sSfL --retry 3 -o "$RUNNER_TEMP/$t" \
-            "https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_VERSION/$t"
-          echo "$LLVM_SRC_SHA256  $RUNNER_TEMP/$t" | sha256sum -c -
-          mkdir -p "$RUNNER_TEMP/llvm"
-          # Only what a runtimes build reads, not the whole monorepo.
-          tar xJf "$RUNNER_TEMP/$t" -C "$RUNNER_TEMP/llvm" --strip-components=1 \
-            "llvm-project-$LLVM_VERSION.src/"{runtimes,libcxx,libcxxabi,libc,cmake,llvm/cmake,llvm/utils}
-          scripts/build-libcxx.sh "$RUNNER_TEMP/llvm" "$RUNNER_TEMP/libcxx-ps4"
+          pins: ${{ steps.env.outputs.pins }}
 
       - name: Build the test for the PS4
         run: |
@@ -70,7 +48,7 @@ jobs:
           cmake -S tests/cxx23 -B build-ps4 -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE="$GITHUB_WORKSPACE/toolchain/ps4-cxx23.cmake" \
             -DORBIS_KIT_DIR="$ORBIS_KIT_DIR" \
-            -DPS4_LIBCXX="$RUNNER_TEMP/libcxx-ps4" \
+            -DPS4_LIBCXX="$PS4_LIBCXX" \
             -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
           cmake --build build-ps4 -v | tail -3
 
@@ -83,7 +61,7 @@ jobs:
           if grep -q -- "$sdk_cxx" build-ps4/compile_commands.json; then
             echo "!! compile uses the SDK's libc++ 11 headers ($sdk_cxx)" >&2; exit 1
           fi
-          if grep -qE -- '(^|\s)-lc\+\+(\s|$)|lib/libc\+\+\.a' <(grep -h 'LINK_LIBRARIES\|LINK_FLAGS' build-ps4/build.ninja | grep -v "$RUNNER_TEMP/libcxx-ps4"); then
+          if grep -qE -- '(^|\s)-lc\+\+(\s|$)|lib/libc\+\+\.a' <(grep -h 'LINK_LIBRARIES\|LINK_FLAGS' build-ps4/build.ninja | grep -v "$PS4_LIBCXX"); then
             echo "!! link pulls in the SDK's libc++" >&2; exit 1
           fi
           elf="$(find build-ps4 -name 'cxx23' -type f -o -name 'cxx23.elf' -type f | head -1)"
@@ -91,7 +69,7 @@ jobs:
           llvm-nm -C "$elf" > "$RUNNER_TEMP/cxx23.syms"  # to a file: grep -q + pipefail breaks the pipe
           grep -q '__is_posix_terminal' "$RUNNER_TEMP/cxx23.syms" \
             || { echo "!! $elf has no libc++ 22 print support linked" >&2; exit 1; }
-          echo "OK: $elf built against libc++ $LLVM_VERSION only"
+          echo "OK: $elf built against our libc++ only"
 
       - id: pkg
         uses: ./.github/actions/ps4-package
