@@ -1,20 +1,31 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
-# Apply every *.patch in <patch dir>, in name order, to <source dir>. Each patch is checked first,
+# Apply every *.patch in <patch dir>, in name order (or in the order an order file lists, one patch
+# name per line, when later patches build on earlier ones), to <source dir>. Each patch is checked first,
 # so one that no longer fits fails here instead of half-applying. A stamp file makes a rerun on the
 # same tree a no-op, not a failure.
 #
-#   scripts/apply-patches.sh <source dir> <patch dir>
+#   scripts/apply-patches.sh <source dir> <patch dir> [order file]
 set -euo pipefail
 
 die() { echo "apply-patches: $*" >&2; exit 1; }
-[[ $# -eq 2 ]] || die "usage: $0 <source dir> <patch dir>"
+[[ $# -eq 2 || $# -eq 3 ]] || die "usage: $0 <source dir> <patch dir> [order file]"
 src="$(cd "$1" && pwd)" || die "no source dir $1"
 pdir="$(cd "$2" && pwd)" || die "no patch dir $2"
 
 shopt -s nullglob
-patches=("$pdir"/*.patch)
-[[ ${#patches[@]} -gt 0 ]] || die "no .patch files in $pdir"
+if [[ $# -eq 3 ]]; then
+  [[ -f "$3" ]] || die "no order file $3"
+  patches=()
+  while IFS= read -r name || [[ -n "$name" ]]; do
+    [[ -z "$name" ]] && continue
+    [[ -f "$pdir/$name" ]] || die "order file names $name, not in $pdir"
+    patches+=("$pdir/$name")
+  done < "$3"
+else
+  patches=("$pdir"/*.patch)
+fi
+[[ ${#patches[@]} -gt 0 ]] || die "no patches to apply from $pdir"
 
 stamp="$src/.ps4-recomp-patched-$(basename "$pdir")"
 if [[ -f "$stamp" ]]; then

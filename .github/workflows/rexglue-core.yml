@@ -95,15 +95,9 @@ jobs:
       - name: Upstream's patches in upstream's order, then ours
         run: |
           set -euo pipefail
-          # The order is the $patches list in upstream's apply script (later patches build on earlier ones).
-          sed -n '/^\$patches = @(/,/)$/p' .wwe/scripts/apply-vulkan-patches.ps1 \
-            | grep -oE 'rexglue-[a-z0-9-]+\.patch' > "$RUNNER_TEMP/order.txt"
-          n="$(wc -l < "$RUNNER_TEMP/order.txt")"
-          [ "$n" -gt 0 ] || { echo "!! found no patch list in upstream's apply script" >&2; exit 1; }
-          while read -r p; do
-            git -C .rexglue apply "$GITHUB_WORKSPACE/.wwe/patches/$p" || { echo "!! upstream $p failed" >&2; exit 1; }
-          done < "$RUNNER_TEMP/order.txt"
-          echo "applied $n upstream patches"
+          scripts/wwe-upstream-patch-order.sh .wwe > "$RUNNER_TEMP/order.txt"
+          scripts/apply-patches.sh .rexglue .wwe/patches "$RUNNER_TEMP/order.txt"
+          echo "applied $(wc -l < "$RUNNER_TEMP/order.txt") upstream patches"
           for p in rexglue/patches/*.patch; do
             git -C .rexglue apply --check "$GITHUB_WORKSPACE/$p" || { echo "!! $p conflicts with upstream's patches" >&2; exit 1; }
             echo "OK: $p applies on top"
