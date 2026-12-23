@@ -45,10 +45,11 @@ cp -R "$here/toolchain/fixinc/." "$fixinc/"
 python3 -I "$here/scripts/gen-math-h.py" "$OO_PS4_TOOLCHAIN/include/math.h" "$fixinc/math.h"
 
 build="$src/build-libcxx-ps4"
+# -D before -C: CMake applies arguments in order, and the cache script reads PS4_FIXINC.
 cmake -G Ninja -S "$src/runtimes" -B "$build" \
-  -C "$here/toolchain/libcxx-ps4.cmake" \
   -DPS4_FIXINC="$fixinc" \
-  -DCMAKE_INSTALL_PREFIX="$prefix"
+  -DCMAKE_INSTALL_PREFIX="$prefix" \
+  -C "$here/toolchain/libcxx-ps4.cmake"
 ninja -C "$build" install-cxx install-cxxabi
 
 # Check the artefact, not the exit code: libc++abi must be inside libc++.a, or every program
