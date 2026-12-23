@@ -56,5 +56,8 @@ if ! grep -q ' T __cxa_throw$' "$syms"; then
 fi
 grep -q ' T .*__fs10filesystem' "$syms" || die "$lib lacks std::filesystem"
 grep -q ' T __cxa_thread_atexit$' "$syms" || die "$lib lacks __cxa_thread_atexit (thread_local destructors)"
+if grep -qE ' U (__cxa_thread_atexit_impl|dladdr)$' "$syms"; then
+  die "$lib references a function the PS4 C library lacks (a configure check answered from a non-linking try-compile)"
+fi
 [[ -f "$prefix/include/c++/v1/print" ]] || die "no <print> header: not a C++23 libc++"
 echo "build-libcxx: OK $lib ($(du -h "$lib" | cut -f1))"

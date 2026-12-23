@@ -25,6 +25,10 @@ set(CMAKE_CXX_COMPILER clang++ CACHE STRING "")
 set(CMAKE_AR llvm-ar CACHE STRING "")
 set(CMAKE_RANLIB llvm-ranlib CACHE STRING "")
 set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY CACHE STRING "")
+# Without a link step, check_library_exists reports every function as present. Answer the ones that
+# change code: the SDK's C library has no __cxa_thread_atexit_impl (a false "yes" made
+# __cxa_thread_atexit call it, an undefined symbol at link time).
+set(LIBCXXABI_HAS_CXA_THREAD_ATEXIT_IMPL OFF CACHE BOOL "")
 set(CMAKE_BUILD_TYPE Release CACHE STRING "")
 
 # Same target and platform macros as the orbis-porting-kit toolchain file, plus -march for the
