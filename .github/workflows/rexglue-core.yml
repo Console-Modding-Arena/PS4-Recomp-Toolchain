@@ -14,6 +14,8 @@ env:
   WWE_UPSTREAM_REF: 31e428daf4ea69eab670db408c757b42b21d2ad8  # tag v2.0.0
   # Only what a core-only build reads (see the REXGLUE_CORE_ONLY list in thirdparty/CMakeLists.txt).
   REXGLUE_SUBMODULES: cli11 libmspack o1heap tomlplusplus simde xxHash spdlog fmt utfcpp
+  # Everything else the full runtime needs (no SDL3: the PS4 and headless builds don't use it).
+  REXGLUE_FULL_SUBMODULES: cli11 libmspack o1heap tomlplusplus simde xxHash spdlog fmt utfcpp glslang FFmpeg vulkan-headers vulkan-memory-allocator imgui spirv-tools spirv-headers inja
 
 jobs:
   core:
@@ -85,6 +87,86 @@ jobs:
             -DREXGLUE_CORE_ONLY=ON -DREXGLUE_ENABLE_TRACY=OFF
           ninja -C build-std rexcore
 
+  full-ps4:
+    name: all of ReXGlue for the PS4 (headless UI, no SDL)
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/clang22
+      - id: env
+        uses: ./.github/actions/ps4-env
+      - uses: ./.github/actions/libcxx-ps4
+        with:
+          pins: ${{ steps.env.outputs.pins }}
+      - uses: ./.github/actions/rexglue-src
+        with:
+          ref: ${{ env.REXGLUE_REF }}
+          submodules: ${{ env.REXGLUE_FULL_SUBMODULES }}
+      - name: Build (all errors in one pass)
+        run: |
+          set -uo pipefail
+          cmake -S .rexglue -B build-full -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$GITHUB_WORKSPACE/toolchain/ps4-cxx23.cmake" \
+            -DORBIS_KIT_DIR="$ORBIS_KIT_DIR" -DPS4_LIBCXX="$PS4_LIBCXX" \
+            -DREXGLUE_ENABLE_TRACY=OFF > "$RUNNER_TEMP/configure.log" 2>&1 \
+            || { tail -40 "$RUNNER_TEMP/configure.log"; exit 1; }
+          grep -q 'Platform: ps4-amd64' "$RUNNER_TEMP/configure.log" || { echo "!! not a PS4 configure" >&2; exit 1; }
+          rc=0
+          ninja -C build-full -k 0 > "$RUNNER_TEMP/full-build.log" 2>&1 || rc=$?
+          grep -E 'error:' "$RUNNER_TEMP/full-build.log" | sort | uniq -c | sort -rn | head -60 || true
+          echo "errors: $(grep -c 'error:' "$RUNNER_TEMP/full-build.log" || true)"
+          tail -3 "$RUNNER_TEMP/full-build.log"
+          exit $rc
+
+  full-linux:
+    name: all of ReXGlue on Linux (${{ matrix.ui }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The PS4's path on the PC: headless UI, libc++, Jaguar instructions.
+          - ui: headless
+            headless: "ON"
+            cxxflags: "-stdlib=libc++ -march=btver2"
+            extra: ""
+          # Upstream's own Linux build (SDL, libstdc++), unchanged by our patches.
+          - ui: sdl
+            headless: "OFF"
+            cxxflags: ""
+            extra: sdl3
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/clang22
+        with:
+          host-libcxx: ${{ matrix.ui == 'headless' && 'true' || 'false' }}
+      - if: matrix.ui == 'sdl'
+        name: Window system and audio packages (as upstream's Linux CI)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q libgtk-3-dev libx11-xcb-dev libxss-dev libvulkan-dev \
+            libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev libdecor-0-dev \
+            libasound2-dev libpulse-dev libpipewire-0.3-dev
+      - uses: ./.github/actions/rexglue-src
+        with:
+          ref: ${{ env.REXGLUE_REF }}
+          submodules: ${{ env.REXGLUE_FULL_SUBMODULES }} ${{ matrix.extra }}
+      - name: Build
+        run: |
+          set -euo pipefail
+          cmake -S .rexglue -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_C_FLAGS="${{ matrix.ui == 'headless' && '-march=btver2' || '' }}" \
+            -DCMAKE_CXX_FLAGS="${{ matrix.cxxflags }}" \
+            -DREXGLUE_HEADLESS_UI=${{ matrix.headless }} -DREXGLUE_ENABLE_TRACY=OFF
+          rc=0
+          ninja -C build-linux -k 0 > "$RUNNER_TEMP/linux-build.log" 2>&1 || rc=$?
+          grep -E 'error:' "$RUNNER_TEMP/linux-build.log" | sort | uniq -c | sort -rn | head -60 || true
+          tail -3 "$RUNNER_TEMP/linux-build.log"
+          exit $rc
+
   stack:
     name: our patches apply on top of WWE upstream's SDK patches
     runs-on: ubuntu-latest
@@ -110,7 +192,7 @@ jobs:
           scripts/wwe-upstream-patch-order.sh .wwe > "$RUNNER_TEMP/order.txt"
           scripts/apply-patches.sh .rexglue .wwe/patches "$RUNNER_TEMP/order.txt"
           echo "applied $(wc -l < "$RUNNER_TEMP/order.txt") upstream patches"
-          for p in rexglue/patches/*.patch; do
-            git -C .rexglue apply --check "$GITHUB_WORKSPACE/$p" || { echo "!! $p conflicts with upstream's patches" >&2; exit 1; }
-            echo "OK: $p applies on top"
-          done
+          # Ours in order, for real: later patches build on earlier ones.
+          scripts/apply-patches.sh .rexglue rexglue/patches \
+            || { echo "!! our patches conflict with upstream's" >&2; exit 1; }
+          echo "OK: $(ls rexglue/patches/*.patch | wc -l) of ours apply on top"

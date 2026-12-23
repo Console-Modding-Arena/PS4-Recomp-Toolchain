@@ -1,0 +1,931 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 7e3ff1c..6e3f8f6 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -26,6 +26,16 @@ option(REXGLUE_ENABLE_TRACY                "Enable Tracy profiler integration" O
+ # runtime is being ported. No graphics backend is needed in this mode.
+ option(REXGLUE_CORE_ONLY "Build only rexcore and its dependencies" OFF)
+ option(REXGLUE_ENABLE_PERF_COUNTERS        "Enable lightweight perf counter registry and overlay" ON)
++# No window system: a fixed-size VK_EXT_headless_surface and a plain UI loop, no SDL3. Audio and
++# input use the platform's own backends (nop where none exists). Always on for the PS4, where the
++# driver turns headless presents into video-out flips; on Linux it runs the same path for testing.
++option(REXGLUE_HEADLESS_UI "Headless UI (no SDL3, VK_EXT_headless_surface)" OFF)
++if(PS4)
++    set(REXGLUE_HEADLESS_UI ON CACHE BOOL "" FORCE)
++endif()
++if(REXGLUE_HEADLESS_UI)
++    add_compile_definitions(REX_UI_HEADLESS=1)
++endif()
+ # Propagate profiling defines globally (compiled out in Release)
+ if(REXGLUE_ENABLE_TRACY)
+     add_compile_definitions($<$<NOT:$<CONFIG:Release>>:REXGLUE_ENABLE_PROFILING>)
+@@ -270,8 +280,10 @@ add_subdirectory(src/audio)
+ add_subdirectory(src/graphics)
+ add_subdirectory(src/system)
+ add_subdirectory(src/kernel)
++if(NOT PS4)  # the recompiler runs on the build machine, never on the console
+ add_subdirectory(src/codegen)
+ add_subdirectory(src/rexglue)
++endif()
+ 
+ # Add tests subdirectory if tests are enabled
+ if(REXGLUE_BUILD_TESTS)
+@@ -300,7 +312,7 @@ message(STATUS "===========================================")
+ # SDK install/export rules (skipped when consumed as a subdirectory)
+ if(REXGLUE_CORE_ONLY)
+     # nothing to install or export yet
+-elseif(PROJECT_IS_TOP_LEVEL)
++elseif(PROJECT_IS_TOP_LEVEL AND NOT PS4)  # nothing installs on the console
+     include(cmake/rexglue_devenv.cmake)
+     include(cmake/rexglue_install.cmake)
+ else()
+diff --git a/include/rex/ui/renderdoc_api.h b/include/rex/ui/renderdoc_api.h
+index 536f710..f4ac945 100644
+--- a/include/rex/ui/renderdoc_api.h
++++ b/include/rex/ui/renderdoc_api.h
+@@ -14,7 +14,7 @@
+ 
+ #include <rex/platform/dynlib.h>
+ 
+-#if REX_PLATFORM_MAC
++#if REX_PLATFORM_MAC || REX_PLATFORM_PS4
+ struct RENDERDOC_API_1_0_0;
+ #else
+ #include <renderdoc_app.h>
+diff --git a/include/rex/ui/surface.h b/include/rex/ui/surface.h
+index a302000..2a8bd9d 100644
+--- a/include/rex/ui/surface.h
++++ b/include/rex/ui/surface.h
+@@ -36,6 +36,9 @@ class Surface {
+     kTypeIndex_Win32Hwnd,
+     // macOS — CAMetalLayer presented via MoltenVK (VK_EXT_metal_surface).
+     kTypeIndex_CAMetalLayer,
++    // Any platform: VK_EXT_headless_surface (the PS4 driver presents it to video out). Last, so a
++    // real window system surface wins where both exist.
++    kTypeIndex_Headless,
+   };
+   using TypeFlags = uint32_t;
+   enum : TypeFlags {
+@@ -44,6 +47,7 @@ class Surface {
+     kTypeFlag_XcbWindow = TypeFlags(1) << kTypeIndex_XcbWindow,
+     kTypeFlag_Win32Hwnd = TypeFlags(1) << kTypeIndex_Win32Hwnd,
+     kTypeFlag_CAMetalLayer = TypeFlags(1) << kTypeIndex_CAMetalLayer,
++    kTypeFlag_Headless = TypeFlags(1) << kTypeIndex_Headless,
+   };
+ 
+   Surface(const Surface& surface) = delete;
+diff --git a/include/rex/ui/surface_headless.h b/include/rex/ui/surface_headless.h
+new file mode 100644
+index 0000000..f849e56
+--- /dev/null
++++ b/include/rex/ui/surface_headless.h
+@@ -0,0 +1,28 @@
++#pragma once
++// A presentation surface with no window system behind it: a fixed size, presented through
++// VK_EXT_headless_surface.
++
++#include <cstdint>
++
++#include <rex/ui/surface.h>
++
++namespace rex::ui {
++
++class HeadlessSurface final : public Surface {
++ public:
++  HeadlessSurface(uint32_t width, uint32_t height) : width_(width), height_(height) {}
++  TypeIndex GetType() const override { return kTypeIndex_Headless; }
++
++ protected:
++  bool GetSizeImpl(uint32_t& width_out, uint32_t& height_out) const override {
++    width_out = width_;
++    height_out = height_;
++    return true;
++  }
++
++ private:
++  uint32_t width_;
++  uint32_t height_;
++};
++
++}  // namespace rex::ui
+diff --git a/include/rex/ui/vulkan/functions/instance_ext_headless_surface.inc b/include/rex/ui/vulkan/functions/instance_ext_headless_surface.inc
+new file mode 100644
+index 0000000..89387eb
+--- /dev/null
++++ b/include/rex/ui/vulkan/functions/instance_ext_headless_surface.inc
+@@ -0,0 +1,2 @@
++// VK_EXT_headless_surface functions used in rex.
++XE_UI_VULKAN_FUNCTION(vkCreateHeadlessSurfaceEXT)
+diff --git a/include/rex/ui/vulkan/instance.h b/include/rex/ui/vulkan/instance.h
+index 4edde2b..cd26669 100644
+--- a/include/rex/ui/vulkan/instance.h
++++ b/include/rex/ui/vulkan/instance.h
+@@ -75,6 +75,8 @@ class VulkanInstance {
+ #ifdef VK_USE_PLATFORM_METAL_EXT
+ #include <rex/ui/vulkan/functions/instance_ext_metal_surface.inc>
+ #endif
++    // VK_EXT_headless_surface (#257)
++#include <rex/ui/vulkan/functions/instance_ext_headless_surface.inc>
+     // VK_KHR_get_physical_device_properties2 (#60, promoted to 1.1)
+ #include <rex/ui/vulkan/functions/instance_1_1_khr_get_physical_device_properties2.inc>
+     // VK_EXT_debug_utils (#129)
+@@ -106,6 +108,7 @@ class VulkanInstance {
+ #ifdef VK_USE_PLATFORM_METAL_EXT
+     bool ext_EXT_metal_surface = false;  // #217
+ #endif
++    bool ext_EXT_headless_surface = false;  // #257
+     bool ext_1_1_KHR_get_physical_device_properties2 = false;  // #60
+     bool ext_EXT_debug_utils = false;                          // #129
+     bool ext_KHR_portability_enumeration = false;              // #395
+diff --git a/include/rex/ui/window.h b/include/rex/ui/window.h
+index f607be2..35f2016 100644
+--- a/include/rex/ui/window.h
++++ b/include/rex/ui/window.h
+@@ -29,6 +29,11 @@
+ namespace rex {
+ namespace ui {
+ 
++// The size a window backend opens with (window_width/height, then video mode cvars, then the
++// requested size).
++uint32_t ResolveWindowWidth(uint32_t requested_width);
++uint32_t ResolveWindowHeight(uint32_t requested_height);
++
+ class Window {
+  public:
+   // Transitions between these phases is sequential and looped (and >= and <=
+diff --git a/include/rex/ui/window_headless.h b/include/rex/ui/window_headless.h
+new file mode 100644
+index 0000000..736f631
+--- /dev/null
++++ b/include/rex/ui/window_headless.h
+@@ -0,0 +1,42 @@
++#pragma once
++// A window with no window system: a fixed-size surface (VK_EXT_headless_surface), always focused,
++// never resized. On the PS4 it is the TV.
++
++#include <atomic>
++#include <cstdint>
++#include <memory>
++#include <string_view>
++
++#include <rex/ui/window.h>
++#include <rex/ui/windowed_app_context_headless.h>
++
++namespace rex::ui {
++
++class WindowHeadless final : public Window {
++ public:
++  WindowHeadless(WindowedAppContext& app_context, std::string_view title, uint32_t width,
++                 uint32_t height);
++  ~WindowHeadless() override;
++
++  // Called by HeadlessWindowedAppContext on the UI thread.
++  void HandlePaintIfPending();
++
++ protected:
++  bool OpenImpl() override;
++  void RequestCloseImpl() override;
++  std::unique_ptr<Surface> CreateSurfaceImpl(Surface::TypeFlags allowed_types) override;
++  void RequestPaintImpl() override;
++
++ private:
++  HeadlessWindowedAppContext& headless_app_context() const {
++    return static_cast<HeadlessWindowedAppContext&>(app_context());
++  }
++  void Unregister();
++
++  uint32_t width_;
++  uint32_t height_;
++  bool registered_ = false;
++  std::atomic<bool> paint_pending_{false};
++};
++
++}  // namespace rex::ui
+diff --git a/include/rex/ui/windowed_app_context_headless.h b/include/rex/ui/windowed_app_context_headless.h
+new file mode 100644
+index 0000000..405bcaf
+--- /dev/null
++++ b/include/rex/ui/windowed_app_context_headless.h
+@@ -0,0 +1,40 @@
++#pragma once
++// The UI loop with no window system: runs queued UI functions and paints windows that asked for it.
++
++#include <condition_variable>
++#include <mutex>
++#include <vector>
++
++#include <rex/ui/windowed_app_context.h>
++
++namespace rex::ui {
++
++class WindowHeadless;
++
++class HeadlessWindowedAppContext final : public WindowedAppContext {
++ public:
++  HeadlessWindowedAppContext() = default;
++  ~HeadlessWindowedAppContext() override;
++
++  bool Initialize() { return true; }
++  int RunMainMessageLoop();
++
++  // Any thread: wakes the loop to paint the windows that requested it.
++  void WakeUp();
++
++  // UI thread only.
++  void RegisterWindow(WindowHeadless* window);
++  void UnregisterWindow(WindowHeadless* window);
++
++ protected:
++  void NotifyUILoopOfPendingFunctions() override { WakeUp(); }
++  void PlatformQuitFromUIThread() override { WakeUp(); }
++
++ private:
++  std::mutex wake_mutex_;
++  std::condition_variable wake_cv_;
++  bool woken_ = false;
++  std::vector<WindowHeadless*> windows_;
++};
++
++}  // namespace rex::ui
+diff --git a/src/audio/CMakeLists.txt b/src/audio/CMakeLists.txt
+index d55f16a..9fb31cb 100644
+--- a/src/audio/CMakeLists.txt
++++ b/src/audio/CMakeLists.txt
+@@ -11,10 +11,10 @@ add_library(rexaudio OBJECT
+     xma_register_file.cpp
+     # NOP backend (always available)
+     nop/nop_audio_system.cpp
+-    # SDL backend
+-    sdl/sdl_audio_system.cpp
+-    sdl/sdl_audio_driver.cpp
+ )
++if(NOT REXGLUE_HEADLESS_UI)
++    target_sources(rexaudio PRIVATE sdl/sdl_audio_system.cpp sdl/sdl_audio_driver.cpp)
++endif()
+ add_library(rex::audio ALIAS rexaudio)
+ 
+ rex_target_pch(rexaudio
+@@ -36,6 +36,9 @@ target_include_directories(rexaudio PUBLIC
+ )
+ 
+ target_link_libraries(rexaudio
+-    PUBLIC rexcore SDL3::SDL3
++    PUBLIC rexcore
+     PRIVATE libavcodec libavutil
+ )
++if(NOT REXGLUE_HEADLESS_UI)
++    target_link_libraries(rexaudio PUBLIC SDL3::SDL3)
++endif()
+diff --git a/src/input/CMakeLists.txt b/src/input/CMakeLists.txt
+index 3ea3535..a9960a5 100644
+--- a/src/input/CMakeLists.txt
++++ b/src/input/CMakeLists.txt
+@@ -29,10 +29,15 @@ target_include_directories(rexinput PUBLIC
+     $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
+     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+ )
+-if(WIN32)
++if(REXGLUE_HEADLESS_UI)
++    # No SDL: platform drivers only (nop and MnK are above).
++elseif(WIN32)
+     target_sources(rexinput PRIVATE sdl/sdl_input_driver.cpp xinput/xinput_input_driver.cpp)
+ else()
+     target_sources(rexinput PRIVATE sdl/sdl_input_driver.cpp)
+ endif()
+ 
+-target_link_libraries(rexinput PUBLIC rexcore rexui SDL3::SDL3)
++target_link_libraries(rexinput PUBLIC rexcore rexui)
++if(NOT REXGLUE_HEADLESS_UI)
++    target_link_libraries(rexinput PUBLIC SDL3::SDL3)
++endif()
+diff --git a/src/input/input_system.cpp b/src/input/input_system.cpp
+index 813bb1c..0a935d8 100644
+--- a/src/input/input_system.cpp
++++ b/src/input/input_system.cpp
+@@ -19,7 +19,9 @@
+ #include <rex/input/input_system.h>
+ #include <rex/input/mnk/mnk_input_driver.h>
+ #include <rex/input/nop/nop_input_driver.h>
++#if !REX_UI_HEADLESS
+ #include <rex/input/sdl/sdl_input_driver.h>
++#endif
+ #include <rex/input/state_merge.h>
+ #include <rex/input/xinput/xinput_input_driver.h>
+ #include <rex/logging.h>
+@@ -334,12 +336,14 @@ std::unique_ptr<InputSystem> CreateDefaultInputSystem(bool tool_mode) {
+     }
+ #endif
+ 
++#if !REX_UI_HEADLESS
+     if (REXCVAR_GET(input_backend) == "sdl") {
+       auto sdl_driver = std::make_unique<sdl::SDLInputDriver>(nullptr, 0);
+       if (sdl_driver->Setup() == X_STATUS_SUCCESS) {
+         input->AddDriver(std::move(sdl_driver));
+       }
+     }
++#endif
+ 
+     // MnK driver (keyboard/mouse -> controller emulation)
+     auto mnk_driver = std::make_unique<mnk::MnkInputDriver>(nullptr, 0);
+diff --git a/src/kernel/xam/xam_net.cpp b/src/kernel/xam/xam_net.cpp
+index 531f8f7..d533427 100644
+--- a/src/kernel/xam/xam_net.cpp
++++ b/src/kernel/xam/xam_net.cpp
+@@ -39,6 +39,7 @@
+ #include <winsock2.h>                    // NOLINT(build/include_order)
+ #elif REX_PLATFORM_LINUX || REX_PLATFORM_MAC || REX_PLATFORM_PS4
+ #include <arpa/inet.h>
++#include <sys/select.h>  // fd_set, timeval: not pulled in by the rest on the PS4
+ #include <netinet/in.h>
+ #include <netinet/ip.h>
+ #include <sys/socket.h>
+diff --git a/src/system/CMakeLists.txt b/src/system/CMakeLists.txt
+index fc46d86..05d2f5d 100644
+--- a/src/system/CMakeLists.txt
++++ b/src/system/CMakeLists.txt
+@@ -83,13 +83,16 @@ target_link_libraries(rexruntime
+         fmt::fmt
+         spdlog::spdlog
+         tomlplusplus
+-        SDL3::SDL3
+     PRIVATE
+         aes128
+         mspack
+         xxHash::xxhash
+ )
+ 
++if(NOT REXGLUE_HEADLESS_UI)
++    target_link_libraries(rexruntime PUBLIC SDL3::SDL3)
++endif()
++
+ if(REXGLUE_ENABLE_TRACY)
+     # TARGET_NAME is what tells install(EXPORT) this text is a target to
+     # namespace. Without it the plain name survives into the installed config
+diff --git a/src/ui/CMakeLists.txt b/src/ui/CMakeLists.txt
+index 5bd3dc5..33ce9ac 100644
+--- a/src/ui/CMakeLists.txt
++++ b/src/ui/CMakeLists.txt
+@@ -12,13 +12,15 @@ set(REXUI_CORE_SOURCES
+     menu_item.cpp
+     presenter.cpp
+     renderdoc_api.cpp
+-    sdl_virtual_key.cpp
+     window.cpp
+-    window_sdl.cpp
+     windowed_app.cpp
+     windowed_app_context.cpp
+-    windowed_app_context_sdl.cpp
+ )
++if(REXGLUE_HEADLESS_UI)
++    list(APPEND REXUI_CORE_SOURCES window_headless.cpp windowed_app_context_headless.cpp)
++else()
++    list(APPEND REXUI_CORE_SOURCES sdl_virtual_key.cpp window_sdl.cpp windowed_app_context_sdl.cpp)
++endif()
+ 
+ # Optional overlay dialogs
+ set(REXUI_OVERLAY_SOURCES
+@@ -64,7 +66,9 @@ if(REXGLUE_USE_D3D12)
+ endif()
+ 
+ # Platform-specific sources (windowing itself is SDL3, platform-independent)
+-if(WIN32)
++if(REXGLUE_HEADLESS_UI)
++    set(REXUI_PLATFORM_SOURCES)  # surface_headless.h is header-only
++elseif(WIN32)
+     set(REXUI_PLATFORM_SOURCES
+         surface_win.cpp
+     )
+@@ -112,8 +116,10 @@ target_link_libraries(rexui PUBLIC
+     rexcore
+     renderdoc
+     imgui::imgui
+-    SDL3::SDL3
+ )
++if(NOT REXGLUE_HEADLESS_UI)
++    target_link_libraries(rexui PUBLIC SDL3::SDL3)
++endif()
+ target_link_libraries(rexui PRIVATE utf8cpp)
+ 
+ if(REXGLUE_FIDELITYFX_SOURCE_DIR AND EXISTS "${REXGLUE_FIDELITYFX_SOURCE_DIR}/sdk/include")
+@@ -146,7 +152,9 @@ if(REXGLUE_USE_VULKAN)
+ endif()
+ 
+ # Platform-specific dependencies
+-if(UNIX AND NOT APPLE)
++if(REXGLUE_HEADLESS_UI)
++    # No window system libraries.
++elseif(UNIX AND NOT APPLE)
+     find_package(PkgConfig REQUIRED)
+     pkg_check_modules(X11_XCB REQUIRED x11-xcb)
+     # Required, not optional: vulkan/api.h pulls in <wayland-client.h> on every
+diff --git a/src/ui/renderdoc_api.cpp b/src/ui/renderdoc_api.cpp
+index e1a5287..5161c10 100644
+--- a/src/ui/renderdoc_api.cpp
++++ b/src/ui/renderdoc_api.cpp
+@@ -16,8 +16,8 @@ namespace rex {
+ namespace ui {
+ 
+ std::unique_ptr<RenderDocAPI> RenderDocAPI::CreateIfConnected() {
+-#if REX_PLATFORM_MAC
+-  // The vendored RenderDoc app API header doesn't expose a macOS path.
++#if REX_PLATFORM_MAC || REX_PLATFORM_PS4
++  // The vendored RenderDoc app API header doesn't expose a macOS (or PS4) path.
+   // Keep RenderDoc optional and simply report "not connected" on this platform.
+   return nullptr;
+ #else
+diff --git a/src/ui/rex_app.cpp b/src/ui/rex_app.cpp
+index b94fe9e..a6018ba 100644
+--- a/src/ui/rex_app.cpp
++++ b/src/ui/rex_app.cpp
+@@ -305,9 +305,17 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
+   return true;
+ }
+ 
++#if REX_UI_HEADLESS
++#include <rex/audio/nop/nop_audio_system.h>
++#endif
++
+ bool ReXApp::SetupPresentation() {
+   config_.gpu_plugin = REXCVAR_GET(gpu_plugin);
++#if REX_UI_HEADLESS
++  config_.audio_factory = REX_AUDIO_BACKEND(rex::audio::nop::NopAudioSystem);  // no SDL audio
++#else
+   config_.audio_factory = REX_AUDIO_BACKEND(rex::audio::sdl::SDLAudioSystem);
++#endif
+   config_.input_factory = REX_INPUT_BACKEND(rex::input::CreateDefaultInputSystem);
+   config_.kernel_init = rex::kernel::InitializeKernel;
+ 
+diff --git a/src/ui/vulkan/vulkan_instance.cpp b/src/ui/vulkan/vulkan_instance.cpp
+index 914b311..f1b6109 100644
+--- a/src/ui/vulkan/vulkan_instance.cpp
++++ b/src/ui/vulkan/vulkan_instance.cpp
+@@ -27,6 +27,11 @@
+ 
+ REXCVAR_DEFINE_BOOL(vulkan_log_debug_messages, true, "UI/Vulkan", "Log Vulkan debug messages");
+ 
++#if REX_PLATFORM_PS4
++// The RADV ICD's entry point (no public header: a loader finds it by name, and here we are the loader).
++extern "C" PFN_vkVoidFunction vk_icdGetInstanceProcAddr(VkInstance instance, const char* pName);
++#endif
++
+ namespace rex {
+ namespace ui {
+ namespace vulkan {
+@@ -74,6 +79,10 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
+     }
+     return nullptr;
+   }
++#elif REX_PLATFORM_PS4
++  // No loader and no shared objects: the RADV ICD is linked in, and its entry point is the loader.
++  (void)loader_loaded;
++  ifn.vkGetInstanceProcAddr = vk_icdGetInstanceProcAddr;  // vkDestroyInstance: after creation
+ #else
+   loader_loaded = vulkan_instance->loader_.Load(platform::lib_names::kVulkanLoader);
+   if (!loader_loaded) {
+@@ -82,11 +91,13 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
+   }
+ #endif
+ 
++#if !REX_PLATFORM_PS4
+ #define XE_VULKAN_LOAD_LOADER_FUNCTION(name) \
+   functions_loaded &= (ifn.name = vulkan_instance->loader_.GetSymbol<PFN_##name>(#name)) != nullptr;
+   XE_VULKAN_LOAD_LOADER_FUNCTION(vkGetInstanceProcAddr);
+   XE_VULKAN_LOAD_LOADER_FUNCTION(vkDestroyInstance);
+ #undef XE_VULKAN_LOAD_LOADER_FUNCTION
++#endif
+   if (!functions_loaded) {
+     REXLOG_ERROR("Failed to get Vulkan loader function pointers");
+     return nullptr;
+@@ -164,6 +175,11 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
+     // #217.
+     requested_extensions.emplace("VK_EXT_metal_surface",
+                                  &vulkan_instance->extensions_.ext_EXT_metal_surface);
++#endif
++#if REX_UI_HEADLESS
++    // #257. Only for the headless UI: elsewhere a window system surface is wanted.
++    requested_extensions.emplace("VK_EXT_headless_surface",
++                                 &vulkan_instance->extensions_.ext_EXT_headless_surface);
+ #endif
+   }
+ 
+@@ -386,6 +402,17 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
+ 
+   // Load instance functions.
+ 
++#if REX_PLATFORM_PS4
++  // An ICD only hands out instance-level functions for a real instance.
++  ifn.vkDestroyInstance = PFN_vkDestroyInstance(
++      ifn.vkGetInstanceProcAddr(vulkan_instance->instance_, "vkDestroyInstance"));
++  if (!ifn.vkDestroyInstance) {
++    REXLOG_ERROR("The Vulkan driver returned no vkDestroyInstance");
++    vulkan_instance->instance_ = VK_NULL_HANDLE;  // cannot destroy it: leak it, don't crash
++    return nullptr;
++  }
++#endif
++
+ #define XE_UI_VULKAN_FUNCTION(name)                                                            \
+   functions_loaded &=                                                                          \
+       (ifn.name = PFN_##name(ifn.vkGetInstanceProcAddr(vulkan_instance->instance_, #name))) != \
+@@ -438,6 +465,9 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
+ #include <rex/ui/vulkan/functions/instance_ext_metal_surface.inc>
+   }
+ #endif
++  if (vulkan_instance->extensions_.ext_EXT_headless_surface) {
++#include <rex/ui/vulkan/functions/instance_ext_headless_surface.inc>
++  }
+   if (vulkan_instance->extensions_.ext_KHR_surface) {
+ #include <rex/ui/vulkan/functions/instance_khr_surface.inc>
+   }
+diff --git a/src/ui/vulkan/vulkan_presenter.cpp b/src/ui/vulkan/vulkan_presenter.cpp
+index 23645ef..9311603 100644
+--- a/src/ui/vulkan/vulkan_presenter.cpp
++++ b/src/ui/vulkan/vulkan_presenter.cpp
+@@ -446,6 +446,9 @@ Surface::TypeFlags VulkanPresenter::GetSurfaceTypesSupportedByInstance(
+     type_flags |= Surface::kTypeFlag_CAMetalLayer;
+   }
+ #endif
++  if (instance_extensions.ext_EXT_headless_surface) {
++    type_flags |= Surface::kTypeFlag_Headless;
++  }
+   return type_flags;
+ }
+ 
+@@ -858,6 +861,14 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
+             instance, &surface_create_info, nullptr, &paint_context_.vulkan_surface);
+       } break;
+ #endif
++      case Surface::kTypeIndex_Headless: {
++        VkHeadlessSurfaceCreateInfoEXT surface_create_info;
++        surface_create_info.sType = VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT;
++        surface_create_info.pNext = nullptr;
++        surface_create_info.flags = 0;
++        vulkan_surface_create_result = ifn.vkCreateHeadlessSurfaceEXT(
++            instance, &surface_create_info, nullptr, &paint_context_.vulkan_surface);
++      } break;
+       default:
+         assert_unhandled_case(surface_type);
+         REXLOG_ERROR(
+diff --git a/src/ui/window.cpp b/src/ui/window.cpp
+index b4e045f..b03e886 100644
+--- a/src/ui/window.cpp
++++ b/src/ui/window.cpp
+@@ -18,6 +18,7 @@
+ #include <rex/ui/imgui_drawer.h>
+ #include <rex/ui/presenter.h>
+ #include <rex/ui/window.h>
++#include <rex/graphics/video_mode_util.h>
+ 
+ #include <imgui.h>
+ 
+@@ -68,6 +69,45 @@ REXCVAR_DEFINE_DOUBLE(video_mode_refresh_rate, 60.0, "Display",
+ namespace rex {
+ namespace ui {
+ 
++// The window size a window backend should open with: the cvars win over what the app asks for.
++uint32_t ResolveWindowWidth(uint32_t requested_width) {
++  if (REXCVAR_GET(window_width) > 0) {
++    return uint32_t(REXCVAR_GET(window_width));
++  }
++  if (!rex::cvar::HasNonDefaultValue("window_width")) {
++    if (rex::cvar::HasNonDefaultValue("video_mode_width") && REXCVAR_GET(video_mode_width) > 0) {
++      return uint32_t(std::clamp(REXCVAR_GET(video_mode_width), 1, 8192));
++    }
++    int32_t preset_width = 0;
++    int32_t preset_height = 0;
++    if (rex::graphics::video_mode_util::TryGetResolutionPresetFromCVar(preset_width,
++                                                                       preset_height)) {
++      return uint32_t(std::clamp(preset_width, 1, 8192));
++    }
++  }
++  return requested_width;
++}
++
++uint32_t ResolveWindowHeight(uint32_t requested_height) {
++  if (REXCVAR_GET(window_height) > 0) {
++    return uint32_t(REXCVAR_GET(window_height));
++  }
++  if (!rex::cvar::HasNonDefaultValue("window_height")) {
++    if (rex::cvar::HasNonDefaultValue("video_mode_height") && REXCVAR_GET(video_mode_height) > 0) {
++      return uint32_t(std::clamp(REXCVAR_GET(video_mode_height), 1, 8192));
++    }
++    int32_t preset_width = 0;
++    int32_t preset_height = 0;
++    if (rex::graphics::video_mode_util::TryGetResolutionPresetFromCVar(preset_width,
++                                                                       preset_height)) {
++      return uint32_t(std::clamp(preset_height, 1, 8192));
++    }
++  }
++  return requested_height;
++}
++
++
++
+ Window::Window(WindowedAppContext& app_context, const std::string_view title,
+                uint32_t desired_logical_width, uint32_t desired_logical_height)
+     : app_context_(app_context),
+diff --git a/src/ui/window_headless.cpp b/src/ui/window_headless.cpp
+new file mode 100644
+index 0000000..d59e387
+--- /dev/null
++++ b/src/ui/window_headless.cpp
+@@ -0,0 +1,82 @@
++#include <rex/ui/window_headless.h>
++
++#include <rex/platform.h>
++#include <rex/ui/surface_headless.h>
++
++namespace rex::ui {
++
++std::unique_ptr<Window> Window::Create(WindowedAppContext& app_context, const std::string_view title,
++                                       uint32_t desired_logical_width,
++                                       uint32_t desired_logical_height) {
++#if REX_PLATFORM_PS4
++  // The output is the TV at 1080p (video out scales nothing); the window/video mode cvars still win.
++  desired_logical_width = 1920;
++  desired_logical_height = 1080;
++#endif
++  return std::make_unique<WindowHeadless>(app_context, title,
++                                          ResolveWindowWidth(desired_logical_width),
++                                          ResolveWindowHeight(desired_logical_height));
++}
++
++WindowHeadless::WindowHeadless(WindowedAppContext& app_context, std::string_view title,
++                               uint32_t width, uint32_t height)
++    : Window(app_context, title, width, height), width_(width), height_(height) {}
++
++WindowHeadless::~WindowHeadless() {
++  EnterDestructor();
++  Unregister();
++}
++
++void WindowHeadless::Unregister() {
++  if (registered_) {
++    headless_app_context().UnregisterWindow(this);
++    registered_ = false;
++  }
++}
++
++bool WindowHeadless::OpenImpl() {
++  if (!width_ || !height_) {
++    return false;
++  }
++  headless_app_context().RegisterWindow(this);
++  registered_ = true;
++  WindowDestructionReceiver destruction_receiver(this);
++  OnActualSizeUpdate(width_, height_, destruction_receiver);
++  if (destruction_receiver.IsWindowDestroyed()) {
++    return true;
++  }
++  OnFocusUpdate(true, destruction_receiver);
++  return true;
++}
++
++void WindowHeadless::RequestCloseImpl() {
++  WindowDestructionReceiver destruction_receiver(this);
++  OnBeforeClose(destruction_receiver);
++  if (destruction_receiver.IsWindowDestroyed()) {
++    return;
++  }
++  Unregister();
++  OnAfterClose();
++}
++
++std::unique_ptr<Surface> WindowHeadless::CreateSurfaceImpl(Surface::TypeFlags allowed_types) {
++  if (!(allowed_types & Surface::kTypeFlag_Headless)) {
++    return nullptr;
++  }
++  return std::make_unique<HeadlessSurface>(width_, height_);
++}
++
++void WindowHeadless::RequestPaintImpl() {
++  // Coalesced: at most one pending paint. Any thread.
++  if (!paint_pending_.exchange(true, std::memory_order_acq_rel)) {
++    headless_app_context().WakeUp();
++  }
++}
++
++void WindowHeadless::HandlePaintIfPending() {
++  if (paint_pending_.exchange(false, std::memory_order_acq_rel)) {
++    OnPaint();
++  }
++}
++
++}  // namespace rex::ui
+diff --git a/src/ui/window_sdl.cpp b/src/ui/window_sdl.cpp
+index 2251429..33e85f4 100644
+--- a/src/ui/window_sdl.cpp
++++ b/src/ui/window_sdl.cpp
+@@ -22,7 +22,6 @@
+ #include <utf8.h>
+ 
+ #include <rex/cvar.h>
+-#include <rex/graphics/video_mode_util.h>
+ #include <rex/logging.h>
+ #include <rex/platform.h>
+ #include <rex/ui/flags.h>
+@@ -44,42 +43,6 @@ namespace rex::ui {
+ 
+ namespace {
+ 
+-uint32_t ResolveWindowWidth(uint32_t requested_width) {
+-  if (REXCVAR_GET(window_width) > 0) {
+-    return uint32_t(REXCVAR_GET(window_width));
+-  }
+-  if (!rex::cvar::HasNonDefaultValue("window_width")) {
+-    if (rex::cvar::HasNonDefaultValue("video_mode_width") && REXCVAR_GET(video_mode_width) > 0) {
+-      return uint32_t(std::clamp(REXCVAR_GET(video_mode_width), 1, 8192));
+-    }
+-    int32_t preset_width = 0;
+-    int32_t preset_height = 0;
+-    if (rex::graphics::video_mode_util::TryGetResolutionPresetFromCVar(preset_width,
+-                                                                       preset_height)) {
+-      return uint32_t(std::clamp(preset_width, 1, 8192));
+-    }
+-  }
+-  return requested_width;
+-}
+-
+-uint32_t ResolveWindowHeight(uint32_t requested_height) {
+-  if (REXCVAR_GET(window_height) > 0) {
+-    return uint32_t(REXCVAR_GET(window_height));
+-  }
+-  if (!rex::cvar::HasNonDefaultValue("window_height")) {
+-    if (rex::cvar::HasNonDefaultValue("video_mode_height") && REXCVAR_GET(video_mode_height) > 0) {
+-      return uint32_t(std::clamp(REXCVAR_GET(video_mode_height), 1, 8192));
+-    }
+-    int32_t preset_width = 0;
+-    int32_t preset_height = 0;
+-    if (rex::graphics::video_mode_util::TryGetResolutionPresetFromCVar(preset_width,
+-                                                                       preset_height)) {
+-      return uint32_t(std::clamp(preset_height, 1, 8192));
+-    }
+-  }
+-  return requested_height;
+-}
+-
+ // SDL timer callback (runs on SDL's timer thread): defer the actual hide to
+ // the UI thread. The deferred function only touches the global SDL cursor and
+ // the window's nonvirtual cursor-visibility getter; the window owns the timer
+diff --git a/src/ui/windowed_app_context_headless.cpp b/src/ui/windowed_app_context_headless.cpp
+new file mode 100644
+index 0000000..5558412
+--- /dev/null
++++ b/src/ui/windowed_app_context_headless.cpp
+@@ -0,0 +1,58 @@
++#include <rex/ui/windowed_app_context_headless.h>
++
++#include <algorithm>
++#include <cstdlib>
++
++#include <rex/ui/window_headless.h>
++
++namespace rex::ui {
++
++HeadlessWindowedAppContext::~HeadlessWindowedAppContext() {
++  // Same shutdown contract as the other platforms: leftover functions run before the loop goes.
++  ExecutePendingFunctionsFromUIThread();
++}
++
++void HeadlessWindowedAppContext::WakeUp() {
++  {
++    std::lock_guard<std::mutex> lock(wake_mutex_);
++    woken_ = true;
++  }
++  wake_cv_.notify_one();
++}
++
++void HeadlessWindowedAppContext::RegisterWindow(WindowHeadless* window) {
++  if (std::find(windows_.begin(), windows_.end(), window) == windows_.end()) {
++    windows_.push_back(window);
++  }
++}
++
++void HeadlessWindowedAppContext::UnregisterWindow(WindowHeadless* window) {
++  windows_.erase(std::remove(windows_.begin(), windows_.end(), window), windows_.end());
++}
++
++int HeadlessWindowedAppContext::RunMainMessageLoop() {
++  while (!HasQuitFromUIThread()) {
++    {
++      std::unique_lock<std::mutex> lock(wake_mutex_);
++      wake_cv_.wait(lock, [this] { return woken_; });
++      woken_ = false;
++    }
++    ExecutePendingFunctionsFromUIThread();
++    if (HasQuitFromUIThread()) {
++      break;
++    }
++    // A paint may close or destroy windows: walk a copy, and skip any that left meanwhile.
++    const std::vector<WindowHeadless*> windows = windows_;
++    for (WindowHeadless* window : windows) {
++      if (std::find(windows_.begin(), windows_.end(), window) != windows_.end()) {
++        window->HandlePaintIfPending();
++      }
++      if (HasQuitFromUIThread()) {
++        break;
++      }
++    }
++  }
++  return EXIT_SUCCESS;
++}
++
++}  // namespace rex::ui
+diff --git a/src/ui/windowed_app_main_sdl.cpp b/src/ui/windowed_app_main_sdl.cpp
+index 77bb1dc..53cc2f4 100644
+--- a/src/ui/windowed_app_main_sdl.cpp
++++ b/src/ui/windowed_app_main_sdl.cpp
+@@ -20,7 +20,11 @@
+ #include <rex/logging.h>
+ #include <rex/platform.h>
+ #include <rex/ui/windowed_app.h>
++#if REX_UI_HEADLESS
++#include <rex/ui/windowed_app_context_headless.h>
++#else
+ #include <rex/ui/windowed_app_context_sdl.h>
++#endif
+ 
+ #if REX_PLATFORM_WIN32
+ #ifndef WIN32_LEAN_AND_MEAN
+@@ -43,7 +47,11 @@ int RunWindowedApp(int argc, char** argv) {
+ 
+   int result;
+   {
++#if REX_UI_HEADLESS
++    rex::ui::HeadlessWindowedAppContext app_context;
++#else
+     rex::ui::SDLWindowedAppContext app_context;
++#endif
+     if (!app_context.Initialize()) {
+       return EXIT_FAILURE;
+     }
+diff --git a/thirdparty/CMakeLists.txt b/thirdparty/CMakeLists.txt
+index 28d1dd7..6069966 100644
+--- a/thirdparty/CMakeLists.txt
++++ b/thirdparty/CMakeLists.txt
+@@ -41,8 +41,10 @@ set(REQUIRED_SUBMODULES
+     fmt
+     utfcpp
+     imgui
+-    sdl3
+ )
++if(NOT REXGLUE_HEADLESS_UI)
++    list(APPEND REQUIRED_SUBMODULES sdl3)
++endif()
+ 
+ if(REXGLUE_CORE_ONLY)
+     set(REQUIRED_SUBMODULES cli11 libmspack o1heap tomlplusplus simde xxHash spdlog fmt utfcpp)
+@@ -310,7 +312,9 @@ if(UNIX AND NOT APPLE)
+     set(SDL_PIPEWIRE_SHARED   ON  CACHE BOOL "" FORCE)
+ endif()
+ 
++if(NOT REXGLUE_HEADLESS_UI)
+ add_subdirectory(sdl3)
++endif()
+ 
+ #=============================================================================
+ # DXC API headers (vendored from DirectXShaderCompiler, runtime-loaded)
+@@ -348,7 +352,13 @@ if(REXGLUE_USE_VULKAN)
+ 
+     # Set policy minimum for older glslang versions with outdated cmake_minimum_required
+     set(CMAKE_POLICY_VERSION_MINIMUM 3.5 CACHE STRING "" FORCE)
++    if(PS4)
++        set(UNIX TRUE)  # glslang's OS layer: the Unix one is plain pthreads, which the PS4 has
++    endif()
+     add_subdirectory(glslang)
++    if(PS4)
++        unset(UNIX)
++    endif()
+     # Create alias for older glslang versions that don't provide it
+     if(NOT TARGET glslang::SPIRV)
+         add_library(glslang::SPIRV ALIAS SPIRV)
+@@ -569,6 +579,9 @@ target_include_directories(libavutil
+     PRIVATE ${FFMPEG_ATOMICS_INCLUDE}
+ )
+ target_compile_definitions(libavutil PRIVATE ${FFMPEG_COMMON_DEFINES})
++if(PS4)
++    target_include_directories(libavutil BEFORE PRIVATE "${FFMPEG_OVERLAY_SRC_DIR}/ps4")
++endif()
+ target_compile_options(libavutil PRIVATE -w)  # Suppress warnings in third-party code
+ if(WIN32)
+     target_link_libraries(libavutil PRIVATE bcrypt)
+@@ -698,6 +711,9 @@ target_include_directories(libavcodec
+     PRIVATE ${FFMPEG_ATOMICS_INCLUDE}
+ )
+ target_compile_definitions(libavcodec PRIVATE ${FFMPEG_COMMON_DEFINES})
++if(PS4)
++    target_include_directories(libavcodec BEFORE PRIVATE "${FFMPEG_OVERLAY_SRC_DIR}/ps4")
++endif()
+ target_compile_options(libavcodec PRIVATE -w)  # Suppress warnings in third-party code
+ target_link_libraries(libavcodec PUBLIC libavutil)
+ if(WIN32)
+diff --git a/thirdparty/ffmpeg-overlay/ps4/config.h b/thirdparty/ffmpeg-overlay/ps4/config.h
+new file mode 100644
+index 0000000..ad9f4ee
+--- /dev/null
++++ b/thirdparty/ffmpeg-overlay/ps4/config.h
+@@ -0,0 +1,5 @@
++// FFmpeg config for the PS4 (OpenOrbis: musl on a FreeBSD-derived kernel, x86-64 Jaguar).
++// Every library function the Linux x86-64 config marks present is in the SDK's libraries (checked
++// symbol by symbol); the rest of that config is CPU and compiler facts that hold for Jaguar/clang.
++// Found ahead of FFmpeg's own config.h, which has no case for this platform.
++#include "config_linux_x86_64.h"
