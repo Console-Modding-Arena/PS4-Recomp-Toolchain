@@ -11,7 +11,7 @@ on:
 env:
   REXGLUE_REF: v0.10.0
   # WWE All Stars Recomp v2.0.0 (BSD-3): its 29 SDK patches must keep applying under ours.
-  WWE_UPSTREAM_REF: 9c265f1b6ff1b2b30c4e88d00f48ae86e45f8e32
+  WWE_UPSTREAM_REF: 31e428daf4ea69eab670db408c757b42b21d2ad8  # tag v2.0.0
   # Only what a core-only build reads (see the REXGLUE_CORE_ONLY list in thirdparty/CMakeLists.txt).
   REXGLUE_SUBMODULES: cli11 libmspack o1heap tomlplusplus simde xxHash spdlog fmt utfcpp
 
