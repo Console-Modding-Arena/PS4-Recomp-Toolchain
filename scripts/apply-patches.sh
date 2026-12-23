@@ -27,7 +27,10 @@ else
 fi
 [[ ${#patches[@]} -gt 0 ]] || die "no patches to apply from $pdir"
 
-stamp="$src/.ps4-recomp-patched-$(basename "$pdir")"
+# Keyed on the patches' contents and order, not the directory name: two sets can share a name
+# (upstream's patches/ and ours), and an edited patch must not count as already applied.
+key="$(cat "${patches[@]}" | sha256sum | cut -c1-16)"
+stamp="$src/.ps4-recomp-patched-$key"
 if [[ -f "$stamp" ]]; then
   echo "apply-patches: already applied ($stamp)"
   exit 0
