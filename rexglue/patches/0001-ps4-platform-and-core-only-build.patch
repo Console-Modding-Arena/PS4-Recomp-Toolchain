@@ -338,6 +338,79 @@ index ef5bdf4..054d4d9 100644
  #else
    char buff[FILENAME_MAX] = "";
    readlink("/proc/self/exe", buff, FILENAME_MAX);
+diff --git a/src/core/freebsd_ucontext.h b/src/core/freebsd_ucontext.h
+new file mode 100644
+index 0000000..ea95864
+--- /dev/null
++++ b/src/core/freebsd_ucontext.h
+@@ -0,0 +1,67 @@
++/**
++ * The FreeBSD amd64 ucontext layout, which the PS4 kernel (FreeBSD-derived) uses for signal
++ * handlers and for libkernel's getcontext/makecontext/swapcontext, while the OpenOrbis SDK's musl
++ * headers declare Linux's. Plain layout, no platform headers, so a real FreeBSD build can check it
++ * field by field against the system's own ucontext_t (PS4-Recomp-Toolchain tests/platform).
++ *
++ * Source: FreeBSD sys/x86/include/ucontext.h (amd64 __mcontext), sys/sys/_ucontext.h,
++ * sys/sys/signal.h (sigaltstack).
++ *
++ * SPDX-License-Identifier: BSD-3-Clause
++ */
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++
++namespace rex::arch::freebsd {
++
++struct Mcontext {
++  int64_t mc_onstack;
++  int64_t mc_rdi, mc_rsi, mc_rdx, mc_rcx, mc_r8, mc_r9, mc_rax, mc_rbx, mc_rbp;
++  int64_t mc_r10, mc_r11, mc_r12, mc_r13, mc_r14, mc_r15;
++  uint32_t mc_trapno;
++  uint16_t mc_fs, mc_gs;
++  int64_t mc_addr;
++  uint32_t mc_flags;
++  uint16_t mc_es, mc_ds;
++  int64_t mc_err;
++  int64_t mc_rip, mc_cs, mc_rflags, mc_rsp, mc_ss;
++  long mc_len, mc_fpformat, mc_ownedfp;
++  alignas(16) long mc_fpstate[64];  // FXSAVE area: XMM0 at byte 160
++  int64_t mc_fsbase, mc_gsbase, mc_xfpustate, mc_xfpustate_len;
++  long mc_spare[4];
++};
++
++struct Stack {  // struct sigaltstack / stack_t
++  void* ss_sp;
++  size_t ss_size;
++  int ss_flags;
++};
++
++struct Ucontext {
++  uint32_t uc_sigmask[4];  // sigset_t: 128 bits
++  Mcontext uc_mcontext;
++  Ucontext* uc_link;
++  Stack uc_stack;
++  int uc_flags;
++  int uc_spare[4];
++};
++
++static_assert(offsetof(Mcontext, mc_rdi) == 8);
++static_assert(offsetof(Mcontext, mc_r15) == 120);
++static_assert(offsetof(Mcontext, mc_trapno) == 128);
++static_assert(offsetof(Mcontext, mc_addr) == 136);
++static_assert(offsetof(Mcontext, mc_err) == 152);
++static_assert(offsetof(Mcontext, mc_rip) == 160);
++static_assert(offsetof(Mcontext, mc_rflags) == 176);
++static_assert(offsetof(Mcontext, mc_rsp) == 184);
++static_assert(offsetof(Mcontext, mc_fpstate) == 224);
++static_assert(sizeof(Mcontext) == 800);
++static_assert(offsetof(Ucontext, uc_mcontext) == 16);
++static_assert(offsetof(Ucontext, uc_link) == 816);
++static_assert(offsetof(Ucontext, uc_stack) == 824);
++static_assert(offsetof(Ucontext, uc_flags) == 848);
++static_assert(sizeof(Ucontext) == 880);
++
++}  // namespace rex::arch::freebsd
 diff --git a/src/core/mapped_memory_posix.cpp b/src/core/mapped_memory_posix.cpp
 index 8ee8e34..0d5dd40 100644
 --- a/src/core/mapped_memory_posix.cpp
@@ -436,10 +509,10 @@ index fb794b2..a352fc4 100644
  #include <string>
 diff --git a/src/core/ps4_signal_context.h b/src/core/ps4_signal_context.h
 new file mode 100644
-index 0000000..bef6117
+index 0000000..db95c24
 --- /dev/null
 +++ b/src/core/ps4_signal_context.h
-@@ -0,0 +1,139 @@
+@@ -0,0 +1,109 @@
 +/**
 + * PS4 port: the kernel is FreeBSD-derived and delivers a FreeBSD amd64 ucontext to SA_SIGINFO
 + * handlers, but the OpenOrbis SDK's musl headers declare Linux's ucontext/mcontext. Reading the
@@ -450,9 +523,8 @@ index 0000000..bef6117
 + * changes the handler makes (rip, rflags, a modified register) take effect when the signal returns.
 + * The FPU/XMM save area is the FXSAVE format in both layouts, so fpregs points straight at it.
 + *
-+ * Layout: FreeBSD sys/x86/include/ucontext.h (amd64 __mcontext) and sys/sys/_ucontext.h. The
-+ * offsets are checked below; whether the PS4 kernel matches is verified on hardware by the
-+ * runtime test's fault check (piece 4b).
++ * Layout: freebsd_ucontext.h (checked against a real FreeBSD in the toolchain's CI); whether the
++ * PS4 kernel matches is verified on hardware by the platform test's fault check (piece 4b).
 + *
 + * SPDX-License-Identifier: BSD-3-Clause
 + */
@@ -468,6 +540,8 @@ index 0000000..bef6117
 +#include <cstddef>
 +#include <cstdint>
 +
++#include "src/core/freebsd_ucontext.h"
++
 +// musl declares the Linux gregs indices only under _GNU_SOURCE. They are fixed by the x86-64 Linux
 +// ABI; define them when the SDK did not, for this bridge and the shared handler code.
 +#ifndef REG_RIP
@@ -481,39 +555,8 @@ index 0000000..bef6117
 +
 +namespace rex::arch::ps4 {
 +
-+struct FreeBsdMcontext {
-+  int64_t mc_onstack;
-+  int64_t mc_rdi, mc_rsi, mc_rdx, mc_rcx, mc_r8, mc_r9, mc_rax, mc_rbx, mc_rbp;
-+  int64_t mc_r10, mc_r11, mc_r12, mc_r13, mc_r14, mc_r15;
-+  uint32_t mc_trapno;
-+  uint16_t mc_fs, mc_gs;
-+  int64_t mc_addr;
-+  uint32_t mc_flags;
-+  uint16_t mc_es, mc_ds;
-+  int64_t mc_err;
-+  int64_t mc_rip, mc_cs, mc_rflags, mc_rsp, mc_ss;
-+  long mc_len, mc_fpformat, mc_ownedfp;
-+  alignas(16) long mc_fpstate[64];  // FXSAVE area: XMM0 at byte 160
-+  int64_t mc_fsbase, mc_gsbase, mc_xfpustate, mc_xfpustate_len;
-+  long mc_spare[4];
-+};
-+
-+struct FreeBsdUcontext {
-+  uint32_t uc_sigmask[4];  // FreeBSD sigset_t: 128 bits
-+  FreeBsdMcontext uc_mcontext;
-+};
-+
-+static_assert(offsetof(FreeBsdMcontext, mc_rdi) == 8);
-+static_assert(offsetof(FreeBsdMcontext, mc_r15) == 120);
-+static_assert(offsetof(FreeBsdMcontext, mc_trapno) == 128);
-+static_assert(offsetof(FreeBsdMcontext, mc_addr) == 136);
-+static_assert(offsetof(FreeBsdMcontext, mc_err) == 152);
-+static_assert(offsetof(FreeBsdMcontext, mc_rip) == 160);
-+static_assert(offsetof(FreeBsdMcontext, mc_rflags) == 176);
-+static_assert(offsetof(FreeBsdMcontext, mc_rsp) == 184);
-+static_assert(offsetof(FreeBsdMcontext, mc_fpstate) == 224);
-+static_assert(sizeof(FreeBsdMcontext) == 800);
-+static_assert(offsetof(FreeBsdUcontext, uc_mcontext) == 16);
++using FreeBsdMcontext = freebsd::Mcontext;
++using FreeBsdUcontext = freebsd::Ucontext;
 +
 +class Ps4SignalContextBridge {
 + public:

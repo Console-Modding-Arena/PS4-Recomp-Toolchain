@@ -38,49 +38,15 @@
 
 #include <unistd.h>
 
-#if defined(__ORBIS__)
-#include <orbis/libkernel.h>
-#endif
+#include "../common/harness.h"
 
 namespace fs = std::filesystem;
 
 namespace {
 
-struct Result {
-  bool ok;
-  std::string detail;
-};
-
-FILE* g_log = nullptr;
-int g_pass = 0, g_fail = 0;
-
-void emit(std::string_view line) {
-  std::fputs(std::string(line).c_str(), g_log);
-  std::fputc('\n', g_log);
-  std::fflush(g_log);
-  if (g_log != stdout) {
-    fsync(fileno(g_log));
-    std::puts(std::string(line).c_str());  // also to stdout (klog on the PS4)
-  }
-}
-
-void check(std::string_view name, const std::function<Result()>& fn) {
-  Result r;
-  try {
-    r = fn();
-  } catch (const std::exception& e) {
-    r = {false, std::format("threw: {}", e.what())};
-  } catch (...) {
-    r = {false, "threw a non-std exception"};
-  }
-  (r.ok ? g_pass : g_fail)++;
-  emit(std::format("{} {}: {}", r.ok ? "PASS" : "FAIL", name, r.detail));
-}
-
-// Reported but not counted: facts about the platform we want to learn, not requirements yet.
-void info(std::string_view name, const std::string& detail) {
-  emit(std::format("INFO {}: {}", name, detail));
-}
+using harness::check;
+using harness::info;
+using harness::Result;
 
 std::expected<int, std::string> parse_positive(std::string_view s) {
   int v = 0;
@@ -104,38 +70,10 @@ void on_signal(int sig, siginfo_t* info, void*) {
   g_sig_info_signo = info ? info->si_signo : -1;
 }
 
-fs::path test_dir() {
-#if defined(__ORBIS__)
-  return "/data/ps4-recomp-test";
-#else
-  return fs::temp_directory_path() / "ps4-recomp-test";
-#endif
-}
-
-void notify(const std::string& msg) {
-#if defined(__ORBIS__)
-  OrbisNotificationRequest req{};
-  req.type = NotificationRequest;
-  req.targetId = -1;
-  std::snprintf(req.message, sizeof req.message, "%s", msg.c_str());
-  sceKernelSendNotificationRequest(0, &req, sizeof req, 0);
-#else
-  (void)msg;
-#endif
-}
-
 }  // namespace
 
 int main() {
-  std::error_code ec;
-  const fs::path dir = test_dir();
-  fs::create_directories(dir, ec);
-#if defined(__ORBIS__)
-  g_log = std::fopen((dir / "cxx23.txt").c_str(), "w");
-#endif
-  if (!g_log) g_log = stdout;
-
-  emit(std::format("ps4-recomp cxx23 test, __cplusplus={}, libc++ {}", __cplusplus, _LIBCPP_VERSION));
+  harness::open("cxx23", std::format("ps4-recomp cxx23 test, __cplusplus={}, libc++ {}", __cplusplus, _LIBCPP_VERSION));
 
   check("expected", [] {
     auto good = parse_positive("42");
@@ -244,6 +182,8 @@ int main() {
     return Result{ok, std::format("{} {} {} {}", a, b, c, d)};
   });
 
+  const fs::path dir = harness::test_dir();
+  std::error_code ec;
   check("filesystem (copy_file uses the fstream path on PS4)", [&] {
     const fs::path a = dir / "a.bin", b = dir / "b.bin";
     fs::remove(b, ec);
@@ -270,7 +210,7 @@ int main() {
   // ---- signals: last, because a wrong number can terminate the process.
   info("signal numbers", std::format("SIGBUS={} SIGUSR1={} SIGUSR2={} SIGCHLD={} SIGSYS={}", SIGBUS, SIGUSR1,
                                      SIGUSR2, SIGCHLD, SIGSYS));
-  emit("RUNNING signals (if nothing follows, raise(SIGUSR1) killed the process: wrong signal number)");
+  harness::running("signals (if nothing follows, raise(SIGUSR1) killed the process: wrong signal number)");
 
   check("signal handler (SIGUSR1 + SA_SIGINFO)", [] {
     struct sigaction sa{};
@@ -303,14 +243,5 @@ int main() {
                      SIG_BLOCK, rc, err, while_blocked, int(g_sig_seen), rc2));
   }
 
-  const std::string summary = std::format("C++23 test: {} passed, {} failed", g_pass, g_fail);
-  emit(std::format("DONE {}", summary));
-  notify(summary + " (log: /data/ps4-recomp-test/cxx23.txt)");
-
-#if defined(__ORBIS__)
-  // Stay alive so the notification shows; close the app from the PS button.
-  for (;;) sleep(1);
-#else
-  return g_fail == 0 ? 0 : 1;
-#endif
+  return harness::finish("C++23 test");
 }

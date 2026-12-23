@@ -1,0 +1,295 @@
+// SPDX-License-Identifier: MIT
+// Platform facts the ReXGlue runtime relies on, checked the same way on Linux, FreeBSD (CI VM) and
+// the PS4. FreeBSD matters because the PS4 kernel is FreeBSD-derived while the SDK's headers are
+// Linux's (musl): the FreeBSD run checks our layout of the kernel's structures against the real
+// thing before the console sees it.
+//
+//   signal masks   block / unblock / set, through sigprocmask and pthread_sigmask
+//   semaphores     unnamed sem_t posted from a signal handler (ReXGlue's thread suspend)
+//   faults         a write to a protected page: handler reads rip, the fault address and rdi from
+//                  the signal context, redirects rip and sets rax, and execution resumes there
+//   fibers         getcontext/makecontext/swapcontext with the FreeBSD layout on FreeBSD and PS4
+//
+// Risky checks run last, each announced first, so a crash shows where it happened.
+#include <atomic>
+#include <csignal>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <ctime>
+#include <format>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <errno.h>
+#include <pthread.h>
+#include <semaphore.h>
+#include <sys/mman.h>
+#include <ucontext.h>
+#include <unistd.h>
+
+#include "../common/harness.h"
+
+#if !defined(__x86_64__)
+#error the fault probe is x86-64 assembly
+#endif
+
+#if defined(__linux__)
+#define PLATFORM_LINUX_CONTEXT 1
+#elif defined(__FreeBSD__) || defined(__ORBIS__)
+#define PLATFORM_LINUX_CONTEXT 0
+// The layout ReXGlue's PS4 patch uses (rexglue/patches); on real FreeBSD it is checked against the
+// system's own ucontext_t below, and used for the fiber check so the real libc reads our struct.
+#include "src/core/freebsd_ucontext.h"
+namespace bsd = rex::arch::freebsd;
+#else
+#error unsupported platform
+#endif
+
+#if defined(__FreeBSD__) && !defined(__ORBIS__)
+#define S(f) static_assert(offsetof(ucontext_t, uc_mcontext.f) == offsetof(bsd::Ucontext, uc_mcontext.f), #f)
+S(mc_rdi); S(mc_rax); S(mc_r15); S(mc_trapno); S(mc_addr); S(mc_err); S(mc_rip); S(mc_rflags);
+S(mc_rsp); S(mc_fpstate); S(mc_fsbase); S(mc_xfpustate_len);
+#undef S
+static_assert(sizeof(mcontext_t) == sizeof(bsd::Mcontext));
+static_assert(offsetof(ucontext_t, uc_mcontext) == offsetof(bsd::Ucontext, uc_mcontext));
+static_assert(offsetof(ucontext_t, uc_link) == offsetof(bsd::Ucontext, uc_link));
+static_assert(offsetof(ucontext_t, uc_stack) == offsetof(bsd::Ucontext, uc_stack));
+static_assert(offsetof(ucontext_t, uc_stack.ss_sp) == offsetof(bsd::Ucontext, uc_stack.ss_sp));
+static_assert(offsetof(ucontext_t, uc_stack.ss_size) == offsetof(bsd::Ucontext, uc_stack.ss_size));
+static_assert(offsetof(ucontext_t, uc_flags) == offsetof(bsd::Ucontext, uc_flags));
+static_assert(sizeof(ucontext_t) == sizeof(bsd::Ucontext));
+#endif
+
+// The faulting store has a known address and a known resume point: the handler moves rip to
+// ps4r_fault_resume and puts a magic value in rax, which the function then returns.
+asm(R"(
+  .text
+  .globl ps4r_fault_probe
+  .type ps4r_fault_probe,@function
+ps4r_fault_probe:
+  movl $0x1234, (%rdi)
+  .globl ps4r_fault_resume
+ps4r_fault_resume:
+  ret
+  .size ps4r_fault_probe, .-ps4r_fault_probe
+)");
+extern "C" long ps4r_fault_probe(volatile int* target);
+extern "C" char ps4r_fault_resume[];
+
+namespace {
+
+using harness::check;
+using harness::info;
+using harness::Result;
+
+constexpr long kMagic = 0xC0FFEE;
+
+// ---- signal context access: Linux gregs, or the FreeBSD layout (FreeBSD and PS4) ----
+struct Regs {
+  uintptr_t rip, rdi, addr;
+};
+Regs read_regs(void* ctx) {
+#if PLATFORM_LINUX_CONTEXT
+  auto& g = static_cast<ucontext_t*>(ctx)->uc_mcontext.gregs;
+  return {uintptr_t(g[REG_RIP]), uintptr_t(g[REG_RDI]), uintptr_t(g[REG_CR2])};
+#else
+  auto& m = static_cast<bsd::Ucontext*>(ctx)->uc_mcontext;
+  return {uintptr_t(m.mc_rip), uintptr_t(m.mc_rdi), uintptr_t(m.mc_addr)};
+#endif
+}
+void resume_at(void* ctx, uintptr_t rip, long rax) {
+#if PLATFORM_LINUX_CONTEXT
+  auto& g = static_cast<ucontext_t*>(ctx)->uc_mcontext.gregs;
+  g[REG_RIP] = greg_t(rip);
+  g[REG_RAX] = greg_t(rax);
+#else
+  auto& m = static_cast<bsd::Ucontext*>(ctx)->uc_mcontext;
+  m.mc_rip = int64_t(rip);
+  m.mc_rax = rax;
+#endif
+}
+
+// ---- faults ----
+struct FaultSeen {
+  std::atomic<int> signo{0};
+  std::atomic<uintptr_t> rip{0}, rdi{0}, ctx_addr{0}, si_addr{0};
+} g_fault;
+
+void on_fault(int sig, siginfo_t* si, void* ctx) {
+  Regs r = read_regs(ctx);
+  if (r.rip != reinterpret_cast<uintptr_t>(&ps4r_fault_probe)) {
+    // Not our probe (or the context is read wrong): let the default action report it.
+    signal(sig, SIG_DFL);
+    return;
+  }
+  g_fault.signo = sig;
+  g_fault.rip = r.rip;
+  g_fault.rdi = r.rdi;
+  g_fault.ctx_addr = r.addr;
+  g_fault.si_addr = reinterpret_cast<uintptr_t>(si->si_addr);
+  resume_at(ctx, reinterpret_cast<uintptr_t>(ps4r_fault_resume), kMagic);
+}
+
+Result fault_once(volatile int* page) {
+  g_fault.signo = 0;
+  long ret = ps4r_fault_probe(page);
+  const auto want = reinterpret_cast<uintptr_t>(page);
+  bool ok = ret == kMagic && g_fault.rdi == want && g_fault.si_addr == want && g_fault.ctx_addr == want;
+  return {ok, std::format("signal {} rip=probe rdi {} si_addr {} context addr {} resumed rax={:#x}",
+                          int(g_fault.signo), g_fault.rdi == want ? "ok" : "WRONG",
+                          g_fault.si_addr == want ? "ok" : "WRONG", g_fault.ctx_addr == want ? "ok" : "WRONG",
+                          ret)};
+}
+
+// ---- signal masks ----
+std::atomic<int> g_usr2{0};
+void on_usr2(int) { g_usr2++; }
+
+bool is_blocked(int (*mask)(int, const sigset_t*, sigset_t*), int sig) {
+  sigset_t cur;
+  sigemptyset(&cur);
+  return mask(SIG_BLOCK, nullptr, &cur) == 0 && sigismember(&cur, sig) == 1;
+}
+
+int pthread_mask(int how, const sigset_t* set, sigset_t* old) {
+  int e = pthread_sigmask(how, set, old);
+  if (e) {
+    errno = e;
+    return -1;
+  }
+  return 0;
+}
+
+Result mask_round_trip(int (*mask)(int, const sigset_t*, sigset_t*)) {
+  sigset_t usr2, old, none;
+  sigemptyset(&usr2);
+  sigaddset(&usr2, SIGUSR2);
+  sigemptyset(&none);
+  std::string trace;
+  auto step = [&](const char* what, bool ok) {
+    trace += std::format("{}={} ", what, ok ? "ok" : "NO");
+    return ok;
+  };
+  if (mask(SIG_SETMASK, &none, &old) != 0) return {false, std::format("SIG_SETMASK(empty) errno {}", errno)};
+  g_usr2 = 0;
+  bool ok = true;
+  ok &= step("block", mask(SIG_BLOCK, &usr2, nullptr) == 0 && is_blocked(mask, SIGUSR2));
+  pthread_kill(pthread_self(), SIGUSR2);
+  ok &= step("held", g_usr2 == 0);
+  sigset_t pend;
+  sigemptyset(&pend);
+  ok &= step("pending", sigpending(&pend) == 0 && sigismember(&pend, SIGUSR2) == 1);
+  ok &= step("unblock", mask(SIG_UNBLOCK, &usr2, nullptr) == 0 && !is_blocked(mask, SIGUSR2));
+  ok &= step("delivered", g_usr2 == 1);
+  ok &= step("setmask", mask(SIG_SETMASK, &usr2, nullptr) == 0 && is_blocked(mask, SIGUSR2));
+  pthread_kill(pthread_self(), SIGUSR2);
+  ok &= step("held2", g_usr2 == 1);
+  ok &= step("setmask-empty", mask(SIG_SETMASK, &none, nullptr) == 0 && !is_blocked(mask, SIGUSR2));
+  ok &= step("delivered2", g_usr2 == 2);
+  mask(SIG_SETMASK, &old, nullptr);
+  return {ok, std::format("SIG_BLOCK={} SIG_UNBLOCK={} SIG_SETMASK={}: {}", SIG_BLOCK, SIG_UNBLOCK, SIG_SETMASK, trace)};
+}
+
+// ---- semaphore posted from a signal handler ----
+sem_t g_sem;
+void on_usr1_post(int) { sem_post(&g_sem); }
+
+// ---- fibers ----
+#if PLATFORM_LINUX_CONTEXT
+using Ctx = ucontext_t;
+ucontext_t* sys(Ctx* c) { return c; }
+#else
+using Ctx = bsd::Ucontext;  // the kernel's layout, passed to the SDK's/libc's functions as-is
+ucontext_t* sys(Ctx* c) { return reinterpret_cast<ucontext_t*>(c); }
+#endif
+Ctx g_main_ctx, g_fiber_ctx;
+std::atomic<int> g_fiber_steps{0};
+std::atomic<uintptr_t> g_fiber_local{0};
+void fiber_entry() {
+  int local = 0;
+  g_fiber_local = reinterpret_cast<uintptr_t>(&local);
+  g_fiber_steps = 1;
+  swapcontext(sys(&g_fiber_ctx), sys(&g_main_ctx));
+  g_fiber_steps = 2;
+  swapcontext(sys(&g_fiber_ctx), sys(&g_main_ctx));
+}
+
+}  // namespace
+
+int main() {
+  harness::open("platform", std::format("ps4-recomp platform test, page size {}", sysconf(_SC_PAGESIZE)));
+  info("signal numbers", std::format("SIGSEGV={} SIGBUS={} SIGUSR1={} SIGUSR2={} SIG_BLOCK={} SIG_UNBLOCK={} SIG_SETMASK={}",
+                                     SIGSEGV, SIGBUS, SIGUSR1, SIGUSR2, SIG_BLOCK, SIG_UNBLOCK, SIG_SETMASK));
+
+  struct sigaction sa{};
+  sa.sa_handler = on_usr2;
+  sigemptyset(&sa.sa_mask);
+  sigaction(SIGUSR2, &sa, nullptr);
+  check("signal mask via sigprocmask", [] { return mask_round_trip(sigprocmask); });
+  check("signal mask via pthread_sigmask", [] { return mask_round_trip(pthread_mask); });
+
+  check("unnamed semaphore posted from a signal handler", [] {
+    if (sem_init(&g_sem, 0, 0) != 0) return Result{false, std::format("sem_init errno {}", errno)};
+    struct sigaction s{};
+    s.sa_handler = on_usr1_post;
+    sigemptyset(&s.sa_mask);
+    sigaction(SIGUSR1, &s, nullptr);
+    pthread_kill(pthread_self(), SIGUSR1);
+    timespec deadline{};
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += 2;
+    int rc = sem_timedwait(&g_sem, &deadline);
+    int err = rc ? errno : 0;
+    sem_destroy(&g_sem);
+    return Result{rc == 0, rc == 0 ? "posted and received" : std::format("sem_timedwait errno {}", err)};
+  });
+
+  // ---- risky from here ----
+  const size_t page_size = size_t(sysconf(_SC_PAGESIZE));
+  void* page = mmap(nullptr, page_size, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+  if (page == MAP_FAILED) {
+    check("map a protected page", [] { return Result{false, std::format("mmap errno {}", errno)}; });
+  } else {
+    struct sigaction f{};
+    f.sa_sigaction = on_fault;
+    f.sa_flags = SA_SIGINFO;
+    sigemptyset(&f.sa_mask);
+    sigaction(SIGSEGV, &f, nullptr);
+    sigaction(SIGBUS, &f, nullptr);
+    harness::running("fault on a protected page (a crash here: the signal context layout is wrong)");
+    check("fault: read context, redirect rip, resume (main thread)",
+          [&] { return fault_once(static_cast<volatile int*>(page)); });
+    info("protection fault signal", g_fault.signo == SIGBUS ? "SIGBUS" : g_fault.signo == SIGSEGV ? "SIGSEGV" : "other");
+    harness::running("fault on another thread");
+    check("fault: read context, redirect rip, resume (second thread)", [&] {
+      Result r{false, "thread did not run"};
+      std::thread([&] { r = fault_once(static_cast<volatile int*>(page)); }).join();
+      return r;
+    });
+  }
+
+  harness::running("fibers (a crash here: the ucontext layout is wrong)");
+  check("fiber: getcontext/makecontext/swapcontext there and back twice", [] {
+    constexpr size_t kStack = 256 * 1024;
+    std::vector<unsigned char> stack(kStack);
+    std::memset(&g_fiber_ctx, 0, sizeof g_fiber_ctx);
+    if (getcontext(sys(&g_fiber_ctx)) != 0) return Result{false, std::format("getcontext errno {}", errno)};
+    g_fiber_ctx.uc_stack.ss_sp = stack.data();
+    g_fiber_ctx.uc_stack.ss_size = kStack;
+    g_fiber_ctx.uc_link = &g_main_ctx;
+    makecontext(sys(&g_fiber_ctx), fiber_entry, 0);
+    g_fiber_steps = 0;
+    swapcontext(sys(&g_main_ctx), sys(&g_fiber_ctx));
+    int first = g_fiber_steps;
+    swapcontext(sys(&g_main_ctx), sys(&g_fiber_ctx));
+    int second = g_fiber_steps;
+    const auto lo = reinterpret_cast<uintptr_t>(stack.data()), local = uintptr_t(g_fiber_local);
+    bool on_stack = local >= lo && local < lo + kStack;
+    return Result{first == 1 && second == 2 && on_stack,
+                  std::format("steps {} then {}, fiber ran on {} stack", first, second, on_stack ? "its own" : "the WRONG")};
+  });
+
+  return harness::finish("platform test");
+}

@@ -1,0 +1,62 @@
+# Platform facts the ReXGlue runtime relies on (tests/platform), on Linux and on FreeBSD: the PS4
+# kernel is FreeBSD-derived, so the FreeBSD run checks our layouts and signal values against a real
+# FreeBSD before the console. The PS4 build of the same test is packaged for the one hardware run.
+name: platform
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+env:
+  REXGLUE_REF: v0.10.0
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: rexglue/rexglue-sdk
+          ref: ${{ env.REXGLUE_REF }}
+          path: .rexglue
+      - run: scripts/apply-patches.sh .rexglue rexglue/patches
+      - uses: ./.github/actions/clang22
+        with:
+          host-libcxx: "true"
+      - name: Build and run
+        run: |
+          set -euo pipefail
+          cmake -S tests/platform -B build-host -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_CXX_FLAGS="-stdlib=libc++ -Wall -Wextra -Werror" -DREXGLUE_DIR="$PWD/.rexglue"
+          cmake --build build-host
+          ./build-host/platform
+
+  freebsd:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        release: ["13.5", "15.2"]
+    name: freebsd ${{ matrix.release }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: The layout header from our ReXGlue patch (a new file, so no SDK tree is needed)
+        run: |
+          set -euo pipefail
+          mkdir -p .ps4hdr
+          (cd .ps4hdr && git apply --include='src/core/freebsd_ucontext.h' ../rexglue/patches/*.patch)
+          grep -q 'struct Ucontext' .ps4hdr/src/core/freebsd_ucontext.h
+      - uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915  # v1.6.1
+        with:
+          release: ${{ matrix.release }}
+          usesh: true
+          run: |
+            set -eu
+            freebsd-version; c++ --version | head -1
+            sh scripts/check-fixinc-signals.sh toolchain/fixinc cc
+            c++ -std=c++2b -Wall -Wextra -Werror -I.ps4hdr tests/platform/main.cpp -o platform -lpthread
+            ./platform
