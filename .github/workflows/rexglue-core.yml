@@ -161,7 +161,7 @@ jobs:
       - uses: ./.github/actions/rexglue-src
         with:
           ref: ${{ env.REXGLUE_REF }}
-          submodules: ${{ env.REXGLUE_FULL_SUBMODULES }} ${{ matrix.extra }}
+          submodules: ${{ env.REXGLUE_FULL_SUBMODULES }} ${{ matrix.extra }} catch2
       - name: Build
         run: |
           set -euo pipefail
@@ -172,7 +172,8 @@ jobs:
             -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
             -DCMAKE_C_FLAGS="${{ matrix.cflags }}" \
             -DCMAKE_CXX_FLAGS="${{ matrix.cxxflags }}" \
-            -DREXGLUE_HEADLESS_UI=${{ matrix.headless }} -DREXGLUE_ENABLE_TRACY=OFF
+            -DREXGLUE_HEADLESS_UI=${{ matrix.headless }} -DREXGLUE_ENABLE_TRACY=OFF \
+            -DREXGLUE_BUILD_TESTS=ON
           rc=0
           ninja -C build-linux -k 0 > "$RUNNER_TEMP/linux-build.log" 2>&1 || rc=$?
           grep -E 'error:' "$RUNNER_TEMP/linux-build.log" | sort | uniq -c | sort -rn | head -60 || true
@@ -181,6 +182,12 @@ jobs:
       - if: matrix.ui == 'headless'
         name: Headless UI loop test
         run: ./build-linux/headless_ui
+      - name: Input unit tests (keystrokes from pad state, the PS4 pad mapping, assignment)
+        run: |
+          set -euo pipefail
+          t=$(find build-linux .rexglue/out -name unit_tests -type f -perm -u+x | head -1)
+          [ -n "$t" ] || { echo "unit_tests was not built"; exit 1; }
+          "$t" "[input]"
 
   stack:
     name: our patches apply on top of WWE upstream's SDK patches

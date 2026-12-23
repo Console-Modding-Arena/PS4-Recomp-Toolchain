@@ -1,0 +1,1313 @@
+diff --git a/include/rex/input/input.h b/include/rex/input/input.h
+index 450eb34..35cd548 100644
+--- a/include/rex/input/input.h
++++ b/include/rex/input/input.h
+@@ -100,4 +100,23 @@ struct X_INPUT_KEYSTROKE {
+ };
+ static_assert_size(X_INPUT_KEYSTROKE, 8);
+ 
++// What a standard pad reports: every button but Guide (unless `guide`) and the unused 0x0800,
++// full trigger and stick ranges, both motors. `flags` takes X_INPUT_CAPS_*.
++inline X_INPUT_CAPABILITIES StandardGamepadCapabilities(uint16_t flags, bool guide) {
++  X_INPUT_CAPABILITIES c{};
++  c.type = 0x01;      // XINPUT_DEVTYPE_GAMEPAD
++  c.sub_type = 0x01;  // XINPUT_DEVSUBTYPE_GAMEPAD
++  c.flags = flags;
++  c.gamepad.buttons = 0xF3FF | (guide ? X_INPUT_GAMEPAD_GUIDE : 0x0);
++  c.gamepad.left_trigger = 0xFF;
++  c.gamepad.right_trigger = 0xFF;
++  c.gamepad.thumb_lx = static_cast<int16_t>(0xFFFFu);
++  c.gamepad.thumb_ly = static_cast<int16_t>(0xFFFFu);
++  c.gamepad.thumb_rx = static_cast<int16_t>(0xFFFFu);
++  c.gamepad.thumb_ry = static_cast<int16_t>(0xFFFFu);
++  c.vibration.left_motor_speed = 0xFFFFu;
++  c.vibration.right_motor_speed = 0xFFFFu;
++  return c;
++}
++
+ }  // namespace rex::input
+diff --git a/include/rex/input/keystroke_synth.h b/include/rex/input/keystroke_synth.h
+new file mode 100644
+index 0000000..d170e5f
+--- /dev/null
++++ b/include/rex/input/keystroke_synth.h
+@@ -0,0 +1,54 @@
++/**
++ ******************************************************************************
++ * Xenia : Xbox 360 Emulator Research Project                                 *
++ ******************************************************************************
++ * Copyright 2020 Ben Vanik. All rights reserved.                             *
++ * Released under the BSD license - see LICENSE in the root for more details. *
++ ******************************************************************************
++ *
++ * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
++ */
++
++#pragma once
++
++#include <cstdint>
++
++#include <rex/input/input.h>
++#include <rex/system/xtypes.h>
++
++namespace rex::input {
++
++// XInputGetKeystroke for drivers that only poll pad state (SDL, PS4): one keystroke per call
++// from the change since the last one, plus key repeat. Buttons, triggers and stick directions
++// (diagonals as their own keys) are keys. One per pad, so it survives reassignment.
++class KeystrokeSynth {
++ public:
++  static constexpr int16_t kThumbThreshold = 0x4E00;
++  static constexpr uint8_t kTriggerThreshold = 0x1F;
++  static constexpr uint32_t kRepeatDelayMs = 400;
++  static constexpr uint32_t kRepeatRateMs = 100;
++
++  // X_ERROR_SUCCESS with *out filled, or X_ERROR_EMPTY. With `active` false (an overlay has
++  // the input) every held key is reported released, and pressed again once active. `now_ms`
++  // is a millisecond clock that may wrap. user_index is left 0: InputSystem stamps it.
++  X_RESULT Next(const X_INPUT_GAMEPAD& pad, bool active, uint32_t now_ms, X_INPUT_KEYSTROKE* out);
++
++  // Bits 16-33 of the key field: triggers, then left and right stick directions.
++  static uint64_t AnalogToKeyfield(const X_INPUT_GAMEPAD& pad);
++
++ private:
++  enum class RepeatState {
++    Idle,       // no buttons pressed or repeating has ended
++    Waiting,    // a button is held and the delay is awaited
++    Repeating,  // actively repeating at a rate
++  };
++
++  uint64_t buttons_ = 0;
++  RepeatState repeat_state_ = RepeatState::Idle;
++  // the button number that was pressed last:
++  uint8_t repeat_butt_idx_ = 0;
++  // the last time (ms) a down (and/or repeat) event for that button was sent:
++  uint32_t repeat_time_ = 0;
++};
++
++}  // namespace rex::input
+diff --git a/include/rex/input/ps4/ps4_input_driver.h b/include/rex/input/ps4/ps4_input_driver.h
+new file mode 100644
+index 0000000..831c2c3
+--- /dev/null
++++ b/include/rex/input/ps4/ps4_input_driver.h
+@@ -0,0 +1,55 @@
++#pragma once
++
++#include <chrono>
++#include <cstdint>
++#include <mutex>
++#include <vector>
++
++#include <rex/input/input_driver.h>
++#include <rex/input/keystroke_synth.h>
++
++namespace rex::input::ps4 {
++
++// DualShock 4 pads through scePad, one per logged-in user (the PS4 pairs each pad with a user,
++// so a second player signs in to get theirs). A pad that disconnects drops out of the device
++// list and keeps its id, so it comes back as the same guest user; a user who logs out has the
++// pad closed. Mapping: ps4_pad_mapping.h.
++class PS4InputDriver final : public InputDriver {
++ public:
++  explicit PS4InputDriver(rex::ui::Window* window, size_t window_z_order);
++  ~PS4InputDriver() override;
++
++  X_STATUS Setup() override;
++
++  void EnumerateDevices(std::vector<DeviceInfo>& out) override;
++  X_RESULT GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) override;
++  X_RESULT GetDeviceCapabilities(DeviceId id, uint32_t flags,
++                                 X_INPUT_CAPABILITIES* out_caps) override;
++  X_RESULT SetDeviceVibration(DeviceId id, X_INPUT_VIBRATION* vibration) override;
++  X_RESULT GetDeviceKeystroke(DeviceId id, uint32_t flags,
++                              X_INPUT_KEYSTROKE* out_keystroke) override;
++
++ private:
++  struct Pad {
++    int32_t user;
++    int32_t handle;
++    DeviceId id;
++    bool connected = false;
++    X_INPUT_STATE state{};
++    KeystrokeSynth keystroke;
++  };
++
++  void RescanLocked();
++  Pad* FindLocked(DeviceId id);
++  // Reads the pad into pad.state (packet number bumped on change); false when disconnected.
++  bool ReadLocked(Pad& pad);
++
++  std::mutex mutex_;
++  std::vector<Pad> pads_;
++  // Never rewound, so a handle held past a logout resolves to nothing.
++  uint64_t next_device_id_ = 1;
++  bool initialized_ = false;
++  std::chrono::steady_clock::time_point next_scan_{};
++};
++
++}  // namespace rex::input::ps4
+diff --git a/include/rex/input/ps4/ps4_pad_mapping.h b/include/rex/input/ps4/ps4_pad_mapping.h
+new file mode 100644
+index 0000000..3309681
+--- /dev/null
++++ b/include/rex/input/ps4/ps4_pad_mapping.h
+@@ -0,0 +1,92 @@
++#pragma once
++
++#include <cstdint>
++
++#include <rex/input/input.h>
++
++// DualShock 4 to XInput, as pure functions with no Sony headers, so the mapping is tested on any
++// host. The driver (src/input/ps4) fills a PadReading from scePadReadState.
++namespace rex::input::ps4 {
++
++// OrbisPadButton values (orbis/_types/pad.h); the driver static_asserts each against the SDK.
++namespace pad_bits {
++inline constexpr uint32_t kL3 = 0x0002;
++inline constexpr uint32_t kR3 = 0x0004;
++inline constexpr uint32_t kOptions = 0x0008;
++inline constexpr uint32_t kUp = 0x0010;
++inline constexpr uint32_t kRight = 0x0020;
++inline constexpr uint32_t kDown = 0x0040;
++inline constexpr uint32_t kLeft = 0x0080;
++inline constexpr uint32_t kL2 = 0x0100;
++inline constexpr uint32_t kR2 = 0x0200;
++inline constexpr uint32_t kL1 = 0x0400;
++inline constexpr uint32_t kR1 = 0x0800;
++inline constexpr uint32_t kTriangle = 0x1000;
++inline constexpr uint32_t kCircle = 0x2000;
++inline constexpr uint32_t kCross = 0x4000;
++inline constexpr uint32_t kSquare = 0x8000;
++inline constexpr uint32_t kTouchPad = 0x100000;
++// Sony's SCE_PAD_BUTTON_INTERCEPTED, missing from the OpenOrbis headers: the system (the PS
++// button menu, an overlay) has the pad, and the reading is not for the game.
++inline constexpr uint32_t kIntercepted = 0x80000000;
++}  // namespace pad_bits
++
++// The OrbisPadData fields the driver uses.
++struct PadReading {
++  uint32_t buttons = 0;
++  uint8_t lx = 128, ly = 128, rx = 128, ry = 128;  // 0 = left / up
++  uint8_t l2 = 0, r2 = 0;
++  bool connected = false;
++};
++
++// 0..255 to -32767..32767, symmetric about 127.5. Raw, as XInput reports: the game applies its
++// own deadzone (the DS4 rests within a few counts of the centre, far inside it).
++constexpr int16_t StickAxis(uint8_t v) { return int16_t((2 * int32_t(v) - 255) * 32767 / 255); }
++
++// XInput's 16-bit motor speed to the DS4's 8-bit motors.
++constexpr uint8_t MotorSpeed(uint16_t speed) { return uint8_t(speed >> 8); }
++
++// Xbox layout by position: Cross A, Circle B, Square X, Triangle Y, Options Start, touch pad
++// Back. The PS button belongs to the system and never reaches the game, so Guide stays clear;
++// the digital L2/R2 bits are dropped, the analog values being the triggers. An intercepted
++// reading is a neutral pad (nothing held, sticks centred), so held keys are released.
++inline X_INPUT_GAMEPAD ToGamepad(const PadReading& r) {
++  if (r.buttons & pad_bits::kIntercepted) {
++    return X_INPUT_GAMEPAD{};
++  }
++  struct Bit {
++    uint32_t from;
++    uint16_t to;
++  };
++  static constexpr Bit kButtons[] = {
++      {pad_bits::kUp, X_INPUT_GAMEPAD_DPAD_UP},
++      {pad_bits::kDown, X_INPUT_GAMEPAD_DPAD_DOWN},
++      {pad_bits::kLeft, X_INPUT_GAMEPAD_DPAD_LEFT},
++      {pad_bits::kRight, X_INPUT_GAMEPAD_DPAD_RIGHT},
++      {pad_bits::kOptions, X_INPUT_GAMEPAD_START},
++      {pad_bits::kTouchPad, X_INPUT_GAMEPAD_BACK},
++      {pad_bits::kL3, X_INPUT_GAMEPAD_LEFT_THUMB},
++      {pad_bits::kR3, X_INPUT_GAMEPAD_RIGHT_THUMB},
++      {pad_bits::kL1, X_INPUT_GAMEPAD_LEFT_SHOULDER},
++      {pad_bits::kR1, X_INPUT_GAMEPAD_RIGHT_SHOULDER},
++      {pad_bits::kCross, X_INPUT_GAMEPAD_A},
++      {pad_bits::kCircle, X_INPUT_GAMEPAD_B},
++      {pad_bits::kSquare, X_INPUT_GAMEPAD_X},
++      {pad_bits::kTriangle, X_INPUT_GAMEPAD_Y},
++  };
++  uint16_t buttons = 0;
++  for (const Bit& bit : kButtons) {
++    if (r.buttons & bit.from) buttons |= bit.to;
++  }
++  X_INPUT_GAMEPAD g{};
++  g.buttons = buttons;
++  g.left_trigger = r.l2;
++  g.right_trigger = r.r2;
++  g.thumb_lx = StickAxis(r.lx);
++  g.thumb_ly = int16_t(-StickAxis(r.ly));  // DS4 Y grows downwards, XInput's upwards
++  g.thumb_rx = StickAxis(r.rx);
++  g.thumb_ry = int16_t(-StickAxis(r.ry));
++  return g;
++}
++
++}  // namespace rex::input::ps4
+diff --git a/include/rex/input/sdl/sdl_input_driver.h b/include/rex/input/sdl/sdl_input_driver.h
+index cf0e3d1..8777cf4 100644
+--- a/include/rex/input/sdl/sdl_input_driver.h
++++ b/include/rex/input/sdl/sdl_input_driver.h
+@@ -17,14 +17,10 @@
+ #include <vector>
+ 
+ #include <rex/input/input_driver.h>
++#include <rex/input/keystroke_synth.h>
+ 
+ #include <SDL3/SDL.h>
+ 
+-#define HID_SDL_THUMB_THRES 0x4E00
+-#define HID_SDL_TRIGG_THRES 0x1F
+-#define HID_SDL_REPEAT_DELAY 400
+-#define HID_SDL_REPEAT_RATE 100
+-
+ namespace rex::input::sdl {
+ 
+ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener {
+@@ -44,20 +40,6 @@ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener
+   void OnWindowAvailable(rex::ui::Window* window) override;
+ 
+  private:
+-  enum class RepeatState {
+-    Idle,       // no buttons pressed or repeating has ended
+-    Waiting,    // a button is held and the delay is awaited
+-    Repeating,  // actively repeating at a rate
+-  };
+-  struct KeystrokeState {
+-    uint64_t buttons;
+-    RepeatState repeat_state;
+-    // the button number that was pressed last:
+-    uint8_t repeat_butt_idx;
+-    // the last time (ms) a down (and/or repeat) event for that button was send:
+-    uint32_t repeat_time;
+-  };
+-
+   struct ControllerState {
+     SDL_Gamepad* sdl;
+     X_INPUT_CAPABILITIES caps;
+@@ -66,7 +48,7 @@ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener
+     bool is_active;
+     DeviceId id;
+     // Per pad rather than per guest user, so it survives reassignment.
+-    KeystrokeState keystroke;
++    KeystrokeSynth keystroke;
+   };
+ 
+   // WindowListener
+@@ -82,7 +64,6 @@ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener
+   void OnControllerDeviceAxisMotionLocked(const SDL_Event& event);
+   void OnControllerDeviceButtonChangedLocked(const SDL_Event& event);
+ 
+-  inline uint64_t AnalogToKeyfield(const X_INPUT_GAMEPAD& gamepad) const;
+   std::optional<size_t> GetControllerIndexFromInstanceID(SDL_JoystickID instance_id);
+   ControllerState* FindController(DeviceId id);
+   DeviceId AllocateDeviceId();
+diff --git a/src/core/CMakeLists.txt b/src/core/CMakeLists.txt
+index db33247..54bd6f0 100644
+--- a/src/core/CMakeLists.txt
++++ b/src/core/CMakeLists.txt
+@@ -110,10 +110,11 @@ target_link_libraries(rexcore
+         simde
+         tomlplusplus
+         spdlog::spdlog
++        # rex/hash.h, a public header, includes xxhash.h.
++        xxHash::xxhash
+     PRIVATE
+         disruptorplus
+         utf8cpp
+-        xxHash::xxhash
+ )
+ 
+ if(REXGLUE_USE_D3D12)
+diff --git a/src/input/CMakeLists.txt b/src/input/CMakeLists.txt
+index a9960a5..4906eee 100644
+--- a/src/input/CMakeLists.txt
++++ b/src/input/CMakeLists.txt
+@@ -5,6 +5,7 @@ add_library(rexinput OBJECT
+     input_system.cpp
+     device_assignment.cpp
+     state_merge.cpp
++    keystroke_synth.cpp
+     mnk/mnk_input_driver.cpp
+     nop/nop_input_driver.cpp
+ )
+@@ -29,7 +30,11 @@ target_include_directories(rexinput PUBLIC
+     $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
+     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+ )
+-if(REXGLUE_HEADLESS_UI)
++if(PS4)
++    target_sources(rexinput PRIVATE ps4/ps4_input_driver.cpp)
++    # The SDK's stub libraries; the eboot's final link resolves them.
++    target_link_libraries(rexinput PUBLIC ScePad SceUserService)
++elseif(REXGLUE_HEADLESS_UI)
+     # No SDL: platform drivers only (nop and MnK are above).
+ elseif(WIN32)
+     target_sources(rexinput PRIVATE sdl/sdl_input_driver.cpp xinput/xinput_input_driver.cpp)
+diff --git a/src/input/input_system.cpp b/src/input/input_system.cpp
+index 0a935d8..4da48ca 100644
+--- a/src/input/input_system.cpp
++++ b/src/input/input_system.cpp
+@@ -19,6 +19,9 @@
+ #include <rex/input/input_system.h>
+ #include <rex/input/mnk/mnk_input_driver.h>
+ #include <rex/input/nop/nop_input_driver.h>
++#if REX_PLATFORM_PS4
++#include <rex/input/ps4/ps4_input_driver.h>
++#endif
+ #if !REX_UI_HEADLESS
+ #include <rex/input/sdl/sdl_input_driver.h>
+ #endif
+@@ -345,6 +348,14 @@ std::unique_ptr<InputSystem> CreateDefaultInputSystem(bool tool_mode) {
+     }
+ #endif
+ 
++#if REX_PLATFORM_PS4
++    {
++      auto ps4_driver = std::make_unique<ps4::PS4InputDriver>(nullptr, 0);
++      if (ps4_driver->Setup() == X_STATUS_SUCCESS) {
++        input->AddDriver(std::move(ps4_driver));
++      }
++    }
++#endif
+     // MnK driver (keyboard/mouse -> controller emulation)
+     auto mnk_driver = std::make_unique<mnk::MnkInputDriver>(nullptr, 0);
+     if (mnk_driver->Setup() == X_STATUS_SUCCESS) {
+diff --git a/src/input/keystroke_synth.cpp b/src/input/keystroke_synth.cpp
+new file mode 100644
+index 0000000..1cf1f43
+--- /dev/null
++++ b/src/input/keystroke_synth.cpp
+@@ -0,0 +1,183 @@
++/**
++ ******************************************************************************
++ * Xenia : Xbox 360 Emulator Research Project                                 *
++ ******************************************************************************
++ * Copyright 2020 Ben Vanik. All rights reserved.                             *
++ * Released under the BSD license - see LICENSE in the root for more details. *
++ ******************************************************************************
++ *
++ * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
++ */
++
++#include <rex/input/keystroke_synth.h>
++
++#include <array>
++#include <cassert>
++#include <iterator>
++#include <tuple>
++
++#include <rex/ui/virtual_key.h>
++
++namespace rex::input {
++
++X_RESULT KeystrokeSynth::Next(const X_INPUT_GAMEPAD& pad, bool active, uint32_t now_ms,
++                              X_INPUT_KEYSTROKE* out) {
++  // The order of this list is also the order in which events are send if
++  // multiple buttons change at once.
++  static_assert(sizeof(X_INPUT_GAMEPAD::buttons) == 2);
++  static constexpr std::array<rex::ui::VirtualKey, 34> kVkLookup = {
++      // 00 - True buttons from xinput button field
++      rex::ui::VirtualKey::kXInputPadDpadUp,
++      rex::ui::VirtualKey::kXInputPadDpadDown,
++      rex::ui::VirtualKey::kXInputPadDpadLeft,
++      rex::ui::VirtualKey::kXInputPadDpadRight,
++      rex::ui::VirtualKey::kXInputPadStart,
++      rex::ui::VirtualKey::kXInputPadBack,
++      rex::ui::VirtualKey::kXInputPadLThumbPress,
++      rex::ui::VirtualKey::kXInputPadRThumbPress,
++      rex::ui::VirtualKey::kXInputPadLShoulder,
++      rex::ui::VirtualKey::kXInputPadRShoulder,
++      rex::ui::VirtualKey::kNone, /* Guide has no VK */
++      rex::ui::VirtualKey::kNone, /* Unknown */
++      rex::ui::VirtualKey::kXInputPadA,
++      rex::ui::VirtualKey::kXInputPadB,
++      rex::ui::VirtualKey::kXInputPadX,
++      rex::ui::VirtualKey::kXInputPadY,
++      // 16 - Fake buttons generated from analog inputs
++      rex::ui::VirtualKey::kXInputPadLTrigger,
++      rex::ui::VirtualKey::kXInputPadRTrigger,
++      // 18
++      rex::ui::VirtualKey::kXInputPadLThumbUp,
++      rex::ui::VirtualKey::kXInputPadLThumbDown,
++      rex::ui::VirtualKey::kXInputPadLThumbRight,
++      rex::ui::VirtualKey::kXInputPadLThumbLeft,
++      rex::ui::VirtualKey::kXInputPadLThumbUpLeft,
++      rex::ui::VirtualKey::kXInputPadLThumbUpRight,
++      rex::ui::VirtualKey::kXInputPadLThumbDownRight,
++      rex::ui::VirtualKey::kXInputPadLThumbDownLeft,
++      // 26
++      rex::ui::VirtualKey::kXInputPadRThumbUp,
++      rex::ui::VirtualKey::kXInputPadRThumbDown,
++      rex::ui::VirtualKey::kXInputPadRThumbRight,
++      rex::ui::VirtualKey::kXInputPadRThumbLeft,
++      rex::ui::VirtualKey::kXInputPadRThumbUpLeft,
++      rex::ui::VirtualKey::kXInputPadRThumbUpRight,
++      rex::ui::VirtualKey::kXInputPadRThumbDownRight,
++      rex::ui::VirtualKey::kXInputPadRThumbDownLeft,
++  };
++
++  // If input is not active (e.g. due to a dialog overlay), force buttons to
++  // "unpressed". The algorithm will automatically send UP events when
++  // 'active' goes low and DOWN events when it goes high again.
++  const uint64_t curr_butts =
++      active ? (static_cast<uint64_t>(static_cast<uint16_t>(pad.buttons)) | AnalogToKeyfield(pad))
++             : uint64_t(0);
++
++  // Handle repeating. Elapsed time by subtraction, so a wrapping clock still works. A key let
++  // go since the last call is not repeated: its release below comes first, as with XInput.
++  static_assert(kRepeatDelayMs >= kRepeatRateMs);
++  if (repeat_state_ != RepeatState::Idle && !(curr_butts & (uint64_t(1) << repeat_butt_idx_))) {
++    repeat_state_ = RepeatState::Idle;
++  }
++  if (repeat_state_ == RepeatState::Waiting && now_ms - repeat_time_ > kRepeatDelayMs) {
++    repeat_state_ = RepeatState::Repeating;
++  }
++  if (repeat_state_ == RepeatState::Repeating && now_ms - repeat_time_ > kRepeatRateMs) {
++    repeat_time_ = now_ms;
++    rex::ui::VirtualKey vk = kVkLookup.at(repeat_butt_idx_);
++    assert(vk != rex::ui::VirtualKey::kNone);
++    out->virtual_key = uint16_t(vk);
++    out->unicode = 0;
++    out->user_index = 0;
++    out->hid_code = 0;
++    out->flags = X_INPUT_KEYSTROKE_KEYDOWN | X_INPUT_KEYSTROKE_REPEAT;
++    return X_ERROR_SUCCESS;
++  }
++
++  auto butts_changed = curr_butts ^ buttons_;
++  if (!butts_changed) {
++    return X_ERROR_EMPTY;
++  }
++
++  // First try to clear buttons with up events. This is to match xinput
++  // behavior when transitioning thumb sticks, e.g. so that THUMB_UPLEFT is
++  // up before THUMB_LEFT is down.
++  for (auto [clear_pass, pass] = std::tuple{true, 0}; pass < 2; clear_pass = false, pass++) {
++    for (uint8_t i = 0; i < uint8_t(std::size(kVkLookup)); i++) {
++      auto fbutton = uint64_t(1) << i;
++      if (!(butts_changed & fbutton)) {
++        continue;
++      }
++      rex::ui::VirtualKey vk = kVkLookup.at(i);
++      if (vk == rex::ui::VirtualKey::kNone) {
++        continue;
++      }
++
++      out->virtual_key = uint16_t(vk);
++      out->unicode = 0;
++      out->user_index = 0;
++      out->hid_code = 0;
++
++      bool is_pressed = curr_butts & fbutton;
++      if (clear_pass && !is_pressed) {
++        // up
++        out->flags = X_INPUT_KEYSTROKE_KEYUP;
++        buttons_ &= ~fbutton;
++        repeat_state_ = RepeatState::Idle;
++        return X_ERROR_SUCCESS;
++      }
++      if (!clear_pass && is_pressed) {
++        // down
++        out->flags = X_INPUT_KEYSTROKE_KEYDOWN;
++        buttons_ |= fbutton;
++        repeat_state_ = RepeatState::Waiting;
++        repeat_butt_idx_ = i;
++        repeat_time_ = now_ms;
++        return X_ERROR_SUCCESS;
++      }
++    }
++  }
++  return X_ERROR_EMPTY;
++}
++
++uint64_t KeystrokeSynth::AnalogToKeyfield(const X_INPUT_GAMEPAD& gamepad) {
++  uint64_t f = 0;
++
++  f |= static_cast<uint64_t>(gamepad.left_trigger > kTriggerThreshold) << 16;
++  f |= static_cast<uint64_t>(gamepad.right_trigger > kTriggerThreshold) << 17;
++
++  auto thumb_x = static_cast<int16_t>(gamepad.thumb_lx);
++  auto thumb_y = static_cast<int16_t>(gamepad.thumb_ly);
++  for (size_t i = 0; i <= 8; i = i + 8) {
++    uint64_t u = thumb_y > kThumbThreshold;
++    uint64_t d = thumb_y < ~kThumbThreshold;
++    uint64_t r = thumb_x > kThumbThreshold;
++    uint64_t l = thumb_x < ~kThumbThreshold;
++    if (u && l) {
++      u = l = 0;
++      f |= uint64_t(1) << (22 + i);
++    }
++    if (u && r) {
++      u = r = 0;
++      f |= uint64_t(1) << (23 + i);
++    }
++    if (d && r) {
++      d = r = 0;
++      f |= uint64_t(1) << (24 + i);
++    }
++    if (d && l) {
++      d = l = 0;
++      f |= uint64_t(1) << (25 + i);
++    }
++    f |= u << (18 + i);
++    f |= d << (19 + i);
++    f |= r << (20 + i);
++    f |= l << (21 + i);
++
++    thumb_x = static_cast<int16_t>(gamepad.thumb_rx);
++    thumb_y = static_cast<int16_t>(gamepad.thumb_ry);
++  }
++  return f;
++}
++
++}  // namespace rex::input
+diff --git a/src/input/ps4/ps4_input_driver.cpp b/src/input/ps4/ps4_input_driver.cpp
+new file mode 100644
+index 0000000..9531602
+--- /dev/null
++++ b/src/input/ps4/ps4_input_driver.cpp
+@@ -0,0 +1,222 @@
++#include <rex/input/ps4/ps4_input_driver.h>
++
++#include <algorithm>
++#include <cstring>
++#include <iterator>
++#include <string>
++
++#include <rex/chrono/clock.h>
++#include <rex/input/ps4/ps4_pad_mapping.h>
++#include <rex/logging.h>
++
++#include <orbis/Pad.h>
++#include <orbis/UserService.h>
++
++namespace rex::input::ps4 {
++
++namespace {
++
++// The mapping header carries its own copies of the button values, to be testable off the PS4.
++static_assert(pad_bits::kL3 == ORBIS_PAD_BUTTON_L3 && pad_bits::kR3 == ORBIS_PAD_BUTTON_R3 &&
++              pad_bits::kOptions == ORBIS_PAD_BUTTON_OPTIONS && pad_bits::kUp == ORBIS_PAD_BUTTON_UP &&
++              pad_bits::kRight == ORBIS_PAD_BUTTON_RIGHT && pad_bits::kDown == ORBIS_PAD_BUTTON_DOWN &&
++              pad_bits::kLeft == ORBIS_PAD_BUTTON_LEFT && pad_bits::kL2 == ORBIS_PAD_BUTTON_L2 &&
++              pad_bits::kR2 == ORBIS_PAD_BUTTON_R2 && pad_bits::kL1 == ORBIS_PAD_BUTTON_L1 &&
++              pad_bits::kR1 == ORBIS_PAD_BUTTON_R1 &&
++              pad_bits::kTriangle == ORBIS_PAD_BUTTON_TRIANGLE &&
++              pad_bits::kCircle == ORBIS_PAD_BUTTON_CIRCLE &&
++              pad_bits::kCross == ORBIS_PAD_BUTTON_CROSS &&
++              pad_bits::kSquare == ORBIS_PAD_BUTTON_SQUARE &&
++              pad_bits::kTouchPad == ORBIS_PAD_BUTTON_TOUCH_PAD);
++
++constexpr int32_t kPadTypeStandard = ORBIS_PAD_PORT_TYPE_STANDARD;
++// Logins come and go rarely; enumeration may run every poll.
++constexpr auto kRescanInterval = std::chrono::seconds(1);
++
++}  // namespace
++
++PS4InputDriver::PS4InputDriver(rex::ui::Window* window, size_t window_z_order)
++    : InputDriver(window, window_z_order) {}
++
++PS4InputDriver::~PS4InputDriver() {
++  std::lock_guard lock(mutex_);
++  for (const Pad& pad : pads_) {
++    scePadClose(pad.handle);
++  }
++}
++
++X_STATUS PS4InputDriver::Setup() {
++  // Another part of the app may have started the user service already; that is fine.
++  const int32_t user_result = sceUserServiceInitialize(nullptr);
++  if (user_result < 0 && uint32_t(user_result) != ORBIS_USER_SERVICE_ERROR_ALREADY_INITIALIZED) {
++    REXLOG_ERROR("PS4 input: sceUserServiceInitialize failed ({:08X}); no pads",
++                 uint32_t(user_result));
++    return X_STATUS_UNSUCCESSFUL;
++  }
++  const int32_t pad_result = scePadInit();
++  if (pad_result < 0) {
++    REXLOG_ERROR("PS4 input: scePadInit failed ({:08X}); no pads", uint32_t(pad_result));
++    return X_STATUS_UNSUCCESSFUL;
++  }
++  std::lock_guard lock(mutex_);
++  initialized_ = true;
++  RescanLocked();
++  REXLOG_INFO("PS4 input: {} pad(s) open", pads_.size());
++  return X_STATUS_SUCCESS;
++}
++
++void PS4InputDriver::RescanLocked() {
++  const auto now = std::chrono::steady_clock::now();
++  if (!initialized_ || now < next_scan_) {
++    return;
++  }
++  next_scan_ = now + kRescanInterval;
++
++  OrbisUserServiceLoginUserIdList list;
++  if (sceUserServiceGetLoginUserIdList(&list) < 0) {
++    return;  // keep the pads we have; the next scan tries again
++  }
++  auto logged_in = [&](int32_t user) {
++    return user != ORBIS_USER_SERVICE_USER_ID_INVALID &&
++           std::find(std::begin(list.userId), std::end(list.userId), user) != std::end(list.userId);
++  };
++
++  // Logged out: close the pad, and its id is gone for good.
++  for (auto it = pads_.begin(); it != pads_.end();) {
++    if (logged_in(it->user)) {
++      ++it;
++      continue;
++    }
++    REXLOG_INFO("PS4 input: user {} logged out, pad closed", it->user);
++    scePadClose(it->handle);
++    it = pads_.erase(it);
++  }
++
++  for (int32_t user : list.userId) {
++    if (user == ORBIS_USER_SERVICE_USER_ID_INVALID ||
++        std::any_of(pads_.begin(), pads_.end(), [&](const Pad& p) { return p.user == user; })) {
++      continue;
++    }
++    const int32_t handle = scePadOpen(user, kPadTypeStandard, 0, nullptr);
++    if (handle < 0) {
++      // Retried at the next scan: a user can be logged in before their pad is ready.
++      REXLOG_DEBUG("PS4 input: scePadOpen for user {} failed ({:08X})", user, uint32_t(handle));
++      continue;
++    }
++    Pad pad{};
++    pad.user = user;
++    pad.handle = handle;
++    pad.id = DeviceId{next_device_id_++};
++    pads_.push_back(std::move(pad));
++    REXLOG_INFO("PS4 input: user {} pad open", user);
++  }
++}
++
++PS4InputDriver::Pad* PS4InputDriver::FindLocked(DeviceId id) {
++  auto it = std::find_if(pads_.begin(), pads_.end(), [&](const Pad& p) { return p.id == id; });
++  return it == pads_.end() ? nullptr : &*it;
++}
++
++bool PS4InputDriver::ReadLocked(Pad& pad) {
++  OrbisPadData data;
++  std::memset(&data, 0, sizeof(data));
++  if (scePadReadState(pad.handle, &data) < 0 || !data.connected) {
++    pad.connected = false;
++    return false;
++  }
++  pad.connected = true;
++  PadReading reading;
++  reading.buttons = data.buttons;
++  reading.lx = data.leftStick.x;
++  reading.ly = data.leftStick.y;
++  reading.rx = data.rightStick.x;
++  reading.ry = data.rightStick.y;
++  reading.l2 = data.analogButtons.l2;
++  reading.r2 = data.analogButtons.r2;
++  reading.connected = true;
++  const X_INPUT_GAMEPAD gamepad = ToGamepad(reading);
++  if (std::memcmp(&gamepad, &pad.state.gamepad, sizeof(gamepad)) != 0) {
++    pad.state.gamepad = gamepad;
++    pad.state.packet_number = uint32_t(pad.state.packet_number) + 1;
++  }
++  return true;
++}
++
++void PS4InputDriver::EnumerateDevices(std::vector<DeviceInfo>& out) {
++  std::lock_guard lock(mutex_);
++  RescanLocked();
++  for (Pad& pad : pads_) {
++    if (!ReadLocked(pad)) {
++      continue;  // disconnected: absent until it is back, under the same id
++    }
++    DeviceInfo info;
++    info.id = pad.id;
++    info.name = "DualShock 4 (user " + std::to_string(pad.user) + ")";
++    info.guid = "ps4-user-" + std::to_string(pad.user);
++    out.push_back(std::move(info));
++  }
++}
++
++X_RESULT PS4InputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
++  if (!out_state) {
++    return X_ERROR_BAD_ARGUMENTS;
++  }
++  std::lock_guard lock(mutex_);
++  Pad* pad = FindLocked(id);
++  if (!pad || !ReadLocked(*pad)) {
++    return X_ERROR_DEVICE_NOT_CONNECTED;
++  }
++  std::memcpy(out_state, &pad->state, sizeof(*out_state));
++  return X_ERROR_SUCCESS;
++}
++
++X_RESULT PS4InputDriver::GetDeviceCapabilities(DeviceId id, uint32_t /*flags*/,
++                                               X_INPUT_CAPABILITIES* out_caps) {
++  if (!out_caps) {
++    return X_ERROR_BAD_ARGUMENTS;
++  }
++  std::lock_guard lock(mutex_);
++  Pad* pad = FindLocked(id);
++  if (!pad || !pad->connected) {
++    return X_ERROR_DEVICE_NOT_CONNECTED;
++  }
++  // No Guide: the PS button never reaches the game.
++  const X_INPUT_CAPABILITIES caps =
++      StandardGamepadCapabilities(X_INPUT_CAPS_WIRELESS, /*guide=*/false);
++  std::memcpy(out_caps, &caps, sizeof(*out_caps));
++  return X_ERROR_SUCCESS;
++}
++
++X_RESULT PS4InputDriver::SetDeviceVibration(DeviceId id, X_INPUT_VIBRATION* vibration) {
++  if (!vibration) {
++    return X_ERROR_BAD_ARGUMENTS;
++  }
++  std::lock_guard lock(mutex_);
++  Pad* pad = FindLocked(id);
++  if (!pad || !pad->connected) {
++    return X_ERROR_DEVICE_NOT_CONNECTED;
++  }
++  // XInput's left motor is the large, low-frequency one, as is the DS4's lgMotor.
++  OrbisPadVibeParam param;
++  param.lgMotor = MotorSpeed(uint16_t(vibration->left_motor_speed));
++  param.smMotor = MotorSpeed(uint16_t(vibration->right_motor_speed));
++  return scePadSetVibration(pad->handle, &param) < 0 ? X_ERROR_DEVICE_NOT_CONNECTED
++                                                      : X_ERROR_SUCCESS;
++}
++
++X_RESULT PS4InputDriver::GetDeviceKeystroke(DeviceId id, uint32_t /*flags*/,
++                                            X_INPUT_KEYSTROKE* out_keystroke) {
++  if (!out_keystroke) {
++    return X_ERROR_BAD_ARGUMENTS;
++  }
++  const bool active = is_active();
++  std::lock_guard lock(mutex_);
++  Pad* pad = FindLocked(id);
++  if (!pad || !ReadLocked(*pad)) {
++    return X_ERROR_DEVICE_NOT_CONNECTED;
++  }
++  return pad->keystroke.Next(pad->state.gamepad, active,
++                             rex::chrono::Clock::QueryGuestUptimeMillis(), out_keystroke);
++}
++
++}  // namespace rex::input::ps4
+diff --git a/src/input/sdl/sdl_input_driver.cpp b/src/input/sdl/sdl_input_driver.cpp
+index c7c440d..0e4254d 100644
+--- a/src/input/sdl/sdl_input_driver.cpp
++++ b/src/input/sdl/sdl_input_driver.cpp
+@@ -254,50 +254,6 @@ X_RESULT SDLInputDriver::GetDeviceKeystroke(DeviceId id, uint32_t flags,
+     return X_ERROR_BAD_ARGUMENTS;
+   }
+ 
+-  // The order of this list is also the order in which events are send if
+-  // multiple buttons change at once.
+-  static_assert(sizeof(X_INPUT_GAMEPAD::buttons) == 2);
+-  static constexpr std::array<rex::ui::VirtualKey, 34> kVkLookup = {
+-      // 00 - True buttons from xinput button field
+-      rex::ui::VirtualKey::kXInputPadDpadUp,
+-      rex::ui::VirtualKey::kXInputPadDpadDown,
+-      rex::ui::VirtualKey::kXInputPadDpadLeft,
+-      rex::ui::VirtualKey::kXInputPadDpadRight,
+-      rex::ui::VirtualKey::kXInputPadStart,
+-      rex::ui::VirtualKey::kXInputPadBack,
+-      rex::ui::VirtualKey::kXInputPadLThumbPress,
+-      rex::ui::VirtualKey::kXInputPadRThumbPress,
+-      rex::ui::VirtualKey::kXInputPadLShoulder,
+-      rex::ui::VirtualKey::kXInputPadRShoulder,
+-      rex::ui::VirtualKey::kNone, /* Guide has no VK */
+-      rex::ui::VirtualKey::kNone, /* Unknown */
+-      rex::ui::VirtualKey::kXInputPadA,
+-      rex::ui::VirtualKey::kXInputPadB,
+-      rex::ui::VirtualKey::kXInputPadX,
+-      rex::ui::VirtualKey::kXInputPadY,
+-      // 16 - Fake buttons generated from analog inputs
+-      rex::ui::VirtualKey::kXInputPadLTrigger,
+-      rex::ui::VirtualKey::kXInputPadRTrigger,
+-      // 18
+-      rex::ui::VirtualKey::kXInputPadLThumbUp,
+-      rex::ui::VirtualKey::kXInputPadLThumbDown,
+-      rex::ui::VirtualKey::kXInputPadLThumbRight,
+-      rex::ui::VirtualKey::kXInputPadLThumbLeft,
+-      rex::ui::VirtualKey::kXInputPadLThumbUpLeft,
+-      rex::ui::VirtualKey::kXInputPadLThumbUpRight,
+-      rex::ui::VirtualKey::kXInputPadLThumbDownRight,
+-      rex::ui::VirtualKey::kXInputPadLThumbDownLeft,
+-      // 26
+-      rex::ui::VirtualKey::kXInputPadRThumbUp,
+-      rex::ui::VirtualKey::kXInputPadRThumbDown,
+-      rex::ui::VirtualKey::kXInputPadRThumbRight,
+-      rex::ui::VirtualKey::kXInputPadRThumbLeft,
+-      rex::ui::VirtualKey::kXInputPadRThumbUpLeft,
+-      rex::ui::VirtualKey::kXInputPadRThumbUpRight,
+-      rex::ui::VirtualKey::kXInputPadRThumbDownRight,
+-      rex::ui::VirtualKey::kXInputPadRThumbDownLeft,
+-  };
+-
+   auto is_active = this->is_active();
+ 
+   if (is_active) {
+@@ -311,80 +267,8 @@ X_RESULT SDLInputDriver::GetDeviceKeystroke(DeviceId id, uint32_t flags,
+     return X_ERROR_DEVICE_NOT_CONNECTED;
+   }
+ 
+-  // If input is not active (e.g. due to a dialog overlay), force buttons to
+-  // "unpressed". The algorithm will automatically send UP events when
+-  // 'is_active()' goes low and DOWN events when it goes high again.
+-  const uint64_t curr_butts =
+-      is_active ? (static_cast<uint64_t>(static_cast<uint16_t>(controller->state.gamepad.buttons)) |
+-                   AnalogToKeyfield(controller->state.gamepad))
+-                : uint64_t(0);
+-  KeystrokeState& last = controller->keystroke;
+-
+-  // Handle repeating
+-  auto guest_now = rex::chrono::Clock::QueryGuestUptimeMillis();
+-  static_assert(HID_SDL_REPEAT_DELAY >= HID_SDL_REPEAT_RATE);
+-  if (last.repeat_state == RepeatState::Waiting &&
+-      (last.repeat_time + HID_SDL_REPEAT_DELAY < guest_now)) {
+-    last.repeat_state = RepeatState::Repeating;
+-  }
+-  if (last.repeat_state == RepeatState::Repeating &&
+-      (last.repeat_time + HID_SDL_REPEAT_RATE < guest_now)) {
+-    last.repeat_time = guest_now;
+-    rex::ui::VirtualKey vk = kVkLookup.at(last.repeat_butt_idx);
+-    assert_true(vk != rex::ui::VirtualKey::kNone);
+-    out_keystroke->virtual_key = uint16_t(vk);
+-    out_keystroke->unicode = 0;
+-    // InputSystem stamps the guest user this device is assigned to.
+-    out_keystroke->user_index = 0;
+-    out_keystroke->hid_code = 0;
+-    out_keystroke->flags = X_INPUT_KEYSTROKE_KEYDOWN | X_INPUT_KEYSTROKE_REPEAT;
+-    return X_ERROR_SUCCESS;
+-  }
+-
+-  auto butts_changed = curr_butts ^ last.buttons;
+-  if (!butts_changed) {
+-    return X_ERROR_EMPTY;
+-  }
+-
+-  // First try to clear buttons with up events. This is to match xinput
+-  // behavior when transitioning thumb sticks, e.g. so that THUMB_UPLEFT is
+-  // up before THUMB_LEFT is down.
+-  for (auto [clear_pass, pass] = std::tuple{true, 0}; pass < 2; clear_pass = false, pass++) {
+-    for (uint8_t i = 0; i < uint8_t(std::size(kVkLookup)); i++) {
+-      auto fbutton = uint64_t(1) << i;
+-      if (!(butts_changed & fbutton)) {
+-        continue;
+-      }
+-      rex::ui::VirtualKey vk = kVkLookup.at(i);
+-      if (vk == rex::ui::VirtualKey::kNone) {
+-        continue;
+-      }
+-
+-      out_keystroke->virtual_key = uint16_t(vk);
+-      out_keystroke->unicode = 0;
+-      out_keystroke->user_index = 0;
+-      out_keystroke->hid_code = 0;
+-
+-      bool is_pressed = curr_butts & fbutton;
+-      if (clear_pass && !is_pressed) {
+-        // up
+-        out_keystroke->flags = X_INPUT_KEYSTROKE_KEYUP;
+-        last.buttons &= ~fbutton;
+-        last.repeat_state = RepeatState::Idle;
+-        return X_ERROR_SUCCESS;
+-      }
+-      if (!clear_pass && is_pressed) {
+-        // down
+-        out_keystroke->flags = X_INPUT_KEYSTROKE_KEYDOWN;
+-        last.buttons |= fbutton;
+-        last.repeat_state = RepeatState::Waiting;
+-        last.repeat_butt_idx = i;
+-        last.repeat_time = guest_now;
+-        return X_ERROR_SUCCESS;
+-      }
+-    }
+-  }
+-  return X_ERROR_EMPTY;
++  return controller->keystroke.Next(controller->state.gamepad, is_active,
++                                    rex::chrono::Clock::QueryGuestUptimeMillis(), out_keystroke);
+ }
+ 
+ void SDLInputDriver::HandleEvent(const SDL_Event& event) {
+@@ -653,19 +537,7 @@ void SDLInputDriver::UpdateXCapabilities(ControllerState& state) {
+     }
+   }
+ 
+-  auto& c = state.caps;
+-  c.type = 0x01;      // XINPUT_DEVTYPE_GAMEPAD
+-  c.sub_type = 0x01;  // XINPUT_DEVSUBTYPE_GAMEPAD
+-  c.flags = cap_flags;
+-  c.gamepad.buttons = 0xF3FF | (REXCVAR_GET(guide_button) ? X_INPUT_GAMEPAD_GUIDE : 0x0);
+-  c.gamepad.left_trigger = 0xFF;
+-  c.gamepad.right_trigger = 0xFF;
+-  c.gamepad.thumb_lx = static_cast<int16_t>(0xFFFFu);
+-  c.gamepad.thumb_ly = static_cast<int16_t>(0xFFFFu);
+-  c.gamepad.thumb_rx = static_cast<int16_t>(0xFFFFu);
+-  c.gamepad.thumb_ry = static_cast<int16_t>(0xFFFFu);
+-  c.vibration.left_motor_speed = 0xFFFFu;
+-  c.vibration.right_motor_speed = 0xFFFFu;
++  state.caps = StandardGamepadCapabilities(cap_flags, REXCVAR_GET(guide_button));
+ }
+ 
+ void SDLInputDriver::QueueControllerUpdate() {
+@@ -682,44 +554,4 @@ void SDLInputDriver::QueueControllerUpdate() {
+ 
+ // Check if the analog inputs exceed their thresholds to become a button press
+ // and build the bitfield.
+-inline uint64_t SDLInputDriver::AnalogToKeyfield(const X_INPUT_GAMEPAD& gamepad) const {
+-  uint64_t f = 0;
+-
+-  f |= static_cast<uint64_t>(gamepad.left_trigger > HID_SDL_TRIGG_THRES) << 16;
+-  f |= static_cast<uint64_t>(gamepad.right_trigger > HID_SDL_TRIGG_THRES) << 17;
+-
+-  auto thumb_x = static_cast<int16_t>(gamepad.thumb_lx);
+-  auto thumb_y = static_cast<int16_t>(gamepad.thumb_ly);
+-  for (size_t i = 0; i <= 8; i = i + 8) {
+-    uint64_t u = thumb_y > HID_SDL_THUMB_THRES;
+-    uint64_t d = thumb_y < ~HID_SDL_THUMB_THRES;
+-    uint64_t r = thumb_x > HID_SDL_THUMB_THRES;
+-    uint64_t l = thumb_x < ~HID_SDL_THUMB_THRES;
+-    if (u && l) {
+-      u = l = 0;
+-      f |= uint64_t(1) << (22 + i);
+-    }
+-    if (u && r) {
+-      u = r = 0;
+-      f |= uint64_t(1) << (23 + i);
+-    }
+-    if (d && r) {
+-      d = r = 0;
+-      f |= uint64_t(1) << (24 + i);
+-    }
+-    if (d && l) {
+-      d = l = 0;
+-      f |= uint64_t(1) << (25 + i);
+-    }
+-    f |= u << (18 + i);
+-    f |= d << (19 + i);
+-    f |= r << (20 + i);
+-    f |= l << (21 + i);
+-
+-    thumb_x = static_cast<int16_t>(gamepad.thumb_rx);
+-    thumb_y = static_cast<int16_t>(gamepad.thumb_ry);
+-  }
+-  return f;
+-}
+-
+ }  // namespace rex::input::sdl
+diff --git a/src/system/CMakeLists.txt b/src/system/CMakeLists.txt
+index 4d3a4ad..d5df09c 100644
+--- a/src/system/CMakeLists.txt
++++ b/src/system/CMakeLists.txt
+@@ -83,10 +83,11 @@ target_link_libraries(rexruntime
+         fmt::fmt
+         spdlog::spdlog
+         tomlplusplus
++        # rexcore's rex/hash.h includes xxhash.h, and rexcore is linked PRIVATE below.
++        xxHash::xxhash
+     PRIVATE
+         aes128
+         mspack
+-        xxHash::xxhash
+ )
+ 
+ if(NOT REXGLUE_HEADLESS_UI)
+diff --git a/tests/unit/CMakeLists.txt b/tests/unit/CMakeLists.txt
+index 7bd264b..2d06c00 100644
+--- a/tests/unit/CMakeLists.txt
++++ b/tests/unit/CMakeLists.txt
+@@ -16,6 +16,8 @@ add_executable(unit_tests
+     system/achievement_manager_test.cpp
+     system/function_dispatcher_test.cpp
+     input/input_assignment_test.cpp
++    input/keystroke_synth_test.cpp
++    input/ps4_pad_mapping_test.cpp
+     codegen/codegen_writer_test.cpp
+     codegen/output_partition_test.cpp
+     codegen/output_stamp_test.cpp
+diff --git a/tests/unit/input/keystroke_synth_test.cpp b/tests/unit/input/keystroke_synth_test.cpp
+new file mode 100644
+index 0000000..ba03621
+--- /dev/null
++++ b/tests/unit/input/keystroke_synth_test.cpp
+@@ -0,0 +1,145 @@
++#include <catch2/catch_test_macros.hpp>
++
++#include <cstdint>
++#include <limits>
++
++#include <rex/input/keystroke_synth.h>
++#include <rex/ui/virtual_key.h>
++
++using rex::X_RESULT;
++using namespace rex::input;
++using rex::ui::VirtualKey;
++
++namespace {
++
++struct Stroke {
++  X_RESULT result;
++  uint16_t vk;
++  uint16_t flags;
++};
++
++Stroke Next(KeystrokeSynth& synth, const X_INPUT_GAMEPAD& pad, uint32_t now, bool active = true) {
++  X_INPUT_KEYSTROKE k{};
++  const X_RESULT result = synth.Next(pad, active, now, &k);
++  return {result, uint16_t(k.virtual_key), uint16_t(k.flags)};
++}
++
++X_INPUT_GAMEPAD Pad(uint16_t buttons = 0) {
++  X_INPUT_GAMEPAD g{};
++  g.buttons = buttons;
++  return g;
++}
++
++constexpr uint16_t kDown = X_INPUT_KEYSTROKE_KEYDOWN;
++constexpr uint16_t kUp = X_INPUT_KEYSTROKE_KEYUP;
++constexpr uint16_t kRepeat = X_INPUT_KEYSTROKE_KEYDOWN | X_INPUT_KEYSTROKE_REPEAT;
++
++}  // namespace
++
++TEST_CASE("Keystrokes: press, hold to repeat, release", "[input][keystroke]") {
++  KeystrokeSynth s;
++  CHECK(Next(s, Pad(), 1000).result == X_ERROR_EMPTY);
++
++  Stroke st = Next(s, Pad(X_INPUT_GAMEPAD_A), 1000);
++  CHECK(st.result == X_ERROR_SUCCESS);
++  CHECK(st.vk == uint16_t(VirtualKey::kXInputPadA));
++  CHECK(st.flags == kDown);
++  CHECK(Next(s, Pad(X_INPUT_GAMEPAD_A), 1000).result == X_ERROR_EMPTY);
++
++  // Repeats start after the delay, then come once per rate.
++  CHECK(Next(s, Pad(X_INPUT_GAMEPAD_A), 1000 + KeystrokeSynth::kRepeatDelayMs).result ==
++        X_ERROR_EMPTY);
++  st = Next(s, Pad(X_INPUT_GAMEPAD_A), 1001 + KeystrokeSynth::kRepeatDelayMs);
++  CHECK(st.result == X_ERROR_SUCCESS);
++  CHECK(st.flags == kRepeat);
++  CHECK(st.vk == uint16_t(VirtualKey::kXInputPadA));
++  const uint32_t first_repeat = 1001 + KeystrokeSynth::kRepeatDelayMs;
++  CHECK(Next(s, Pad(X_INPUT_GAMEPAD_A), first_repeat + KeystrokeSynth::kRepeatRateMs).result ==
++        X_ERROR_EMPTY);
++  CHECK(Next(s, Pad(X_INPUT_GAMEPAD_A), first_repeat + KeystrokeSynth::kRepeatRateMs + 1).flags ==
++        kRepeat);
++
++  // Released while repeating, and polled long after: the release, not one more repeat.
++  st = Next(s, Pad(), 5000);
++  CHECK(st.result == X_ERROR_SUCCESS);
++  CHECK(st.flags == kUp);
++  CHECK(st.vk == uint16_t(VirtualKey::kXInputPadA));
++  CHECK(Next(s, Pad(), 9000).result == X_ERROR_EMPTY);  // no repeat after release
++}
++
++TEST_CASE("Keystrokes: inactive input releases held keys, active presses them again",
++          "[input][keystroke]") {
++  KeystrokeSynth s;
++  CHECK(Next(s, Pad(X_INPUT_GAMEPAD_B), 0).flags == kDown);
++  Stroke st = Next(s, Pad(X_INPUT_GAMEPAD_B), 10, /*active=*/false);
++  CHECK(st.flags == kUp);
++  CHECK(st.vk == uint16_t(VirtualKey::kXInputPadB));
++  CHECK(Next(s, Pad(X_INPUT_GAMEPAD_B), 2000, false).result == X_ERROR_EMPTY);  // no repeat
++  CHECK(Next(s, Pad(X_INPUT_GAMEPAD_B), 2010).flags == kDown);
++}
++
++TEST_CASE("Keystrokes: releases are reported before presses", "[input][keystroke]") {
++  KeystrokeSynth s;
++  CHECK(Next(s, Pad(X_INPUT_GAMEPAD_Y), 0).flags == kDown);
++  // Y up and A down in the same poll: Y's release comes first although A is earlier in the order.
++  Stroke st = Next(s, Pad(X_INPUT_GAMEPAD_A), 1);
++  CHECK(st.vk == uint16_t(VirtualKey::kXInputPadY));
++  CHECK(st.flags == kUp);
++  st = Next(s, Pad(X_INPUT_GAMEPAD_A), 1);
++  CHECK(st.vk == uint16_t(VirtualKey::kXInputPadA));
++  CHECK(st.flags == kDown);
++}
++
++TEST_CASE("Keystrokes: sticks give directions, diagonals as one key", "[input][keystroke]") {
++  KeystrokeSynth s;
++  X_INPUT_GAMEPAD g = Pad();
++  g.thumb_lx = int16_t(-32767);
++  g.thumb_ly = int16_t(32767);
++  Stroke st = Next(s, g, 0);
++  CHECK(st.vk == uint16_t(VirtualKey::kXInputPadLThumbUpLeft));
++  CHECK(Next(s, g, 0).result == X_ERROR_EMPTY);  // not Up and Left as well
++
++  // Up-left to plain left: the diagonal goes up before left goes down.
++  g.thumb_ly = 0;
++  st = Next(s, g, 1);
++  CHECK(st.vk == uint16_t(VirtualKey::kXInputPadLThumbUpLeft));
++  CHECK(st.flags == kUp);
++  st = Next(s, g, 1);
++  CHECK(st.vk == uint16_t(VirtualKey::kXInputPadLThumbLeft));
++  CHECK(st.flags == kDown);
++
++  KeystrokeSynth r;
++  X_INPUT_GAMEPAD h = Pad();
++  h.thumb_ry = int16_t(-32767);
++  CHECK(Next(r, h, 0).vk == uint16_t(VirtualKey::kXInputPadRThumbDown));
++  // Inside the threshold is no key.
++  KeystrokeSynth t;
++  X_INPUT_GAMEPAD c = Pad();
++  c.thumb_lx = KeystrokeSynth::kThumbThreshold;
++  CHECK(Next(t, c, 0).result == X_ERROR_EMPTY);
++}
++
++TEST_CASE("Keystrokes: triggers past the threshold are keys", "[input][keystroke]") {
++  KeystrokeSynth s;
++  X_INPUT_GAMEPAD g = Pad();
++  g.left_trigger = KeystrokeSynth::kTriggerThreshold;
++  CHECK(Next(s, g, 0).result == X_ERROR_EMPTY);
++  g.left_trigger = KeystrokeSynth::kTriggerThreshold + 1;
++  CHECK(Next(s, g, 0).vk == uint16_t(VirtualKey::kXInputPadLTrigger));
++}
++
++TEST_CASE("Keystrokes: Guide has no virtual key", "[input][keystroke]") {
++  KeystrokeSynth s;
++  CHECK(Next(s, Pad(X_INPUT_GAMEPAD_GUIDE), 0).result == X_ERROR_EMPTY);
++}
++
++TEST_CASE("Keystrokes: repeat timing survives the millisecond clock wrapping",
++          "[input][keystroke]") {
++  KeystrokeSynth s;
++  const uint32_t near_wrap = std::numeric_limits<uint32_t>::max() - 100;
++  CHECK(Next(s, Pad(X_INPUT_GAMEPAD_X), near_wrap).flags == kDown);
++  // 50 ms later the clock has wrapped; still no repeat.
++  CHECK(Next(s, Pad(X_INPUT_GAMEPAD_X), near_wrap + 50).result == X_ERROR_EMPTY);
++  CHECK(Next(s, Pad(X_INPUT_GAMEPAD_X), near_wrap + 1 + KeystrokeSynth::kRepeatDelayMs).flags ==
++        kRepeat);
++}
+diff --git a/tests/unit/input/ps4_pad_mapping_test.cpp b/tests/unit/input/ps4_pad_mapping_test.cpp
+new file mode 100644
+index 0000000..0d69992
+--- /dev/null
++++ b/tests/unit/input/ps4_pad_mapping_test.cpp
+@@ -0,0 +1,129 @@
++#include <catch2/catch_test_macros.hpp>
++
++#include <cstdint>
++
++#include <rex/input/ps4/ps4_pad_mapping.h>
++
++using namespace rex::input;
++using namespace rex::input::ps4;
++
++namespace {
++
++PadReading Centered() {
++  PadReading r{};
++  r.lx = r.ly = r.rx = r.ry = 128;
++  r.connected = true;
++  return r;
++}
++
++}  // namespace
++
++TEST_CASE("PS4 stick axis covers the XInput range symmetrically", "[input][ps4]") {
++  CHECK(StickAxis(0) == -32767);
++  CHECK(StickAxis(255) == 32767);
++  // 127.5 is the true centre: the two middle values sit just either side of zero.
++  CHECK(StickAxis(128) == 128);
++  CHECK(StickAxis(127) == -128);
++  for (int v = 0; v < 256; ++v) {
++    CHECK(StickAxis(uint8_t(255 - v)) == -StickAxis(uint8_t(v)));
++    if (v > 0) {
++      CHECK(StickAxis(uint8_t(v)) > StickAxis(uint8_t(v - 1)));
++    }
++  }
++}
++
++TEST_CASE("PS4 sticks: Y is inverted, X is not, raw like XInput", "[input][ps4]") {
++  PadReading r = Centered();
++  r.lx = 255;  // right
++  r.ly = 0;    // up on the DS4
++  r.rx = 0;    // left
++  r.ry = 255;  // down on the DS4
++  const X_INPUT_GAMEPAD g = ToGamepad(r);
++  CHECK(int16_t(g.thumb_lx) == 32767);
++  CHECK(int16_t(g.thumb_ly) == 32767);
++  CHECK(int16_t(g.thumb_rx) == -32767);
++  CHECK(int16_t(g.thumb_ry) == -32767);
++  // No deadzone here: XInput reports raw values and the game applies its own.
++  const X_INPUT_GAMEPAD c = ToGamepad(Centered());
++  CHECK(int16_t(c.thumb_lx) == 128);
++  CHECK(int16_t(c.thumb_ly) == -128);
++}
++
++TEST_CASE("PS4 triggers pass through unchanged", "[input][ps4]") {
++  for (int v : {0, 1, 0x1F, 0x20, 254, 255}) {
++    PadReading r = Centered();
++    r.l2 = uint8_t(v);
++    r.r2 = uint8_t(255 - v);
++    const X_INPUT_GAMEPAD g = ToGamepad(r);
++    CHECK(g.left_trigger == v);
++    CHECK(g.right_trigger == 255 - v);
++  }
++}
++
++TEST_CASE("PS4 buttons map to their Xbox positions", "[input][ps4]") {
++  struct Case {
++    uint32_t orbis;
++    uint16_t xinput;
++  };
++  const Case cases[] = {
++      {pad_bits::kCross, X_INPUT_GAMEPAD_A},
++      {pad_bits::kCircle, X_INPUT_GAMEPAD_B},
++      {pad_bits::kSquare, X_INPUT_GAMEPAD_X},
++      {pad_bits::kTriangle, X_INPUT_GAMEPAD_Y},
++      {pad_bits::kL1, X_INPUT_GAMEPAD_LEFT_SHOULDER},
++      {pad_bits::kR1, X_INPUT_GAMEPAD_RIGHT_SHOULDER},
++      {pad_bits::kL3, X_INPUT_GAMEPAD_LEFT_THUMB},
++      {pad_bits::kR3, X_INPUT_GAMEPAD_RIGHT_THUMB},
++      {pad_bits::kOptions, X_INPUT_GAMEPAD_START},
++      {pad_bits::kTouchPad, X_INPUT_GAMEPAD_BACK},
++      {pad_bits::kUp, X_INPUT_GAMEPAD_DPAD_UP},
++      {pad_bits::kDown, X_INPUT_GAMEPAD_DPAD_DOWN},
++      {pad_bits::kLeft, X_INPUT_GAMEPAD_DPAD_LEFT},
++      {pad_bits::kRight, X_INPUT_GAMEPAD_DPAD_RIGHT},
++  };
++  uint32_t all_orbis = 0;
++  uint16_t all_xinput = 0;
++  for (const Case& c : cases) {
++    PadReading r = Centered();
++    r.buttons = c.orbis;
++    CHECK(uint16_t(ToGamepad(r).buttons) == c.xinput);
++    all_orbis |= c.orbis;
++    all_xinput |= c.xinput;
++  }
++  PadReading r = Centered();
++  r.buttons = all_orbis;
++  CHECK(uint16_t(ToGamepad(r).buttons) == all_xinput);
++}
++
++TEST_CASE("PS4 bits with no Xbox button are ignored, and Guide is never set", "[input][ps4]") {
++  PadReading r = Centered();
++  // The digital L2/R2 bits (the analog values are the triggers), an unused low bit and every
++  // bit above the touch pad.
++  r.buttons = pad_bits::kL2 | pad_bits::kR2 | 0x1u |
++              (~((pad_bits::kTouchPad << 1) - 1) & ~pad_bits::kIntercepted);
++  CHECK(uint16_t(ToGamepad(r).buttons) == 0);
++  r.buttons = 0x7FFFFFFFu;
++  CHECK((uint16_t(ToGamepad(r).buttons) & X_INPUT_GAMEPAD_GUIDE) == 0);
++}
++
++TEST_CASE("PS4 reading the system intercepted is a neutral pad", "[input][ps4]") {
++  PadReading r{};
++  r.connected = true;
++  r.buttons = pad_bits::kIntercepted | pad_bits::kCross | pad_bits::kOptions;
++  r.lx = r.ly = 0;
++  r.l2 = r.r2 = 255;
++  const X_INPUT_GAMEPAD g = ToGamepad(r);
++  CHECK(uint16_t(g.buttons) == 0);
++  CHECK(g.left_trigger == 0);
++  CHECK(g.right_trigger == 0);
++  CHECK(int16_t(g.thumb_lx) == 0);
++  CHECK(int16_t(g.thumb_ly) == 0);
++}
++
++TEST_CASE("XInput motor speed scales to the DS4's 8-bit motors", "[input][ps4]") {
++  CHECK(MotorSpeed(0) == 0);
++  CHECK(MotorSpeed(255) == 0);
++  CHECK(MotorSpeed(256) == 1);
++  CHECK(MotorSpeed(0x8000) == 0x80);
++  CHECK(MotorSpeed(65535) == 255);
++}
