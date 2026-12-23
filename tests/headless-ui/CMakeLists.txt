@@ -22,5 +22,6 @@ target_link_libraries(headless_ui PRIVATE rex::runtime)
 add_library(headless_app_sources OBJECT
   "${REXGLUE_DIR}/src/ui/rex_app.cpp"
   "${REXGLUE_DIR}/src/ui/windowed_app_main_sdl.cpp")
-target_link_libraries(headless_app_sources PRIVATE rex::runtime)
+# imgui as apps add it themselves (WWE: its thirdparty/imgui include).
+target_link_libraries(headless_app_sources PRIVATE rex::runtime imgui)
 add_dependencies(headless_ui headless_app_sources)
