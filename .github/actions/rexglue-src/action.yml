@@ -1,0 +1,29 @@
+# ReXGlue at a ref, with the given submodules, and our rexglue/patches applied, at .rexglue.
+name: rexglue-src
+description: Check out ReXGlue, init submodules, apply rexglue/patches
+
+inputs:
+  ref:
+    description: ReXGlue tag or commit.
+    required: true
+  submodules:
+    description: Space-separated thirdparty/ submodule names to initialise.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@v4
+      with:
+        repository: rexglue/rexglue-sdk
+        ref: ${{ inputs.ref }}
+        path: .rexglue
+    - shell: bash
+      env:
+        SUBMODULES: ${{ inputs.submodules }}
+      run: |
+        set -euo pipefail
+        for m in $SUBMODULES; do
+          git -C .rexglue submodule update --init --depth 1 "thirdparty/$m"
+        done
+        scripts/apply-patches.sh .rexglue rexglue/patches

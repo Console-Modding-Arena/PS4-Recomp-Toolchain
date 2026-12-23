@@ -1,0 +1,388 @@
+// SPDX-License-Identifier: MIT
+// ReXGlue core on the target: the runtime's own functions (rex::memory, rex::thread,
+// rex::ExceptionHandler, rex::chrono), called the way the game's runtime calls them. Runs on Linux
+// in CI (checks the test itself) and on the PS4 (the hardware answers).
+//
+// Order: safe first; the guest memory layout and fault handling last, each announced, so a crash
+// shows where it happened. INFO lines are facts to learn; PASS/FAIL lines are requirements.
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <format>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <rex/chrono/clock.h>
+#include <rex/exception_handler.h>
+#include <rex/memory/utils.h>
+#include <rex/thread.h>
+#include <rex/thread/fiber.h>
+
+#include "../common/fault_probe.h"
+#include "../common/harness.h"
+
+#if defined(__ORBIS__)
+#include <orbis/libkernel.h>
+#endif
+
+namespace {
+
+using harness::check;
+using harness::info;
+using harness::Result;
+using namespace std::chrono_literals;
+namespace mem = rex::memory;
+namespace thr = rex::thread;
+
+constexpr long kMagic = 0xC0FFEE;
+constexpr uint64_t kMiB = 1024 * 1024;
+
+const char* access_name(mem::PageAccess a) {
+  switch (a) {
+    case mem::PageAccess::kNoAccess: return "none";
+    case mem::PageAccess::kReadOnly: return "R";
+    case mem::PageAccess::kReadWrite: return "RW";
+    case mem::PageAccess::kExecuteReadOnly: return "RX";
+    case mem::PageAccess::kExecuteReadWrite: return "RWX";
+  }
+  return "?";
+}
+
+// ---- exception handler: counts faults in a watched range, resumes the probe with rax = kMagic ----
+struct Watch {
+  std::atomic<uintptr_t> lo{0}, hi{0};
+  std::atomic<int> faults{0};
+  std::atomic<uint64_t> fault_address{0}, pc{0};
+  std::atomic<bool> was_write{false};
+} g_watch;
+
+bool on_exception(rex::Exception* ex, void*) {
+  if (ex->code() != rex::Exception::Code::kAccessViolation) return false;
+  const uint64_t addr = ex->fault_address();
+  if (addr < g_watch.lo || addr >= g_watch.hi) return false;
+  if (ex->pc() != reinterpret_cast<uint64_t>(&ps4r_fault_probe)) return false;
+  g_watch.faults++;
+  g_watch.fault_address = addr;
+  g_watch.pc = ex->pc();
+  g_watch.was_write = ex->access_violation_operation() == rex::Exception::AccessViolationOperation::kWrite;
+  ex->set_resume_pc(reinterpret_cast<uint64_t>(ps4r_fault_resume));
+  ex->ModifyIntRegister(0) = kMagic;  // rax
+  return true;
+}
+
+// Stores through the probe; true if it faulted (and the handler resumed it).
+bool probe_faults(void* target) {
+  int before = g_watch.faults;
+  long ret = ps4r_fault_probe(static_cast<volatile int*>(target));
+  return g_watch.faults != before && ret == kMagic;
+}
+
+// ---- guest memory: the view table of ReXGlue's src/system/xmemory.cpp (Memory::Initialize) ----
+struct View {
+  uint64_t start, end, target;
+};
+constexpr View kGuestViews[] = {
+    {0x00000000, 0x3FFFFFFF, 0x000000000}, {0x40000000, 0x7EFFFFFF, 0x040000000},
+    {0x7F000000, 0x7FFFFFFF, 0x100000000}, {0x80000000, 0x8FFFFFFF, 0x080000000},
+    {0x90000000, 0x9FFFFFFF, 0x080000000}, {0xA0000000, 0xBFFFFFFF, 0x100000000},
+    {0xC0000000, 0xDFFFFFFF, 0x100000000}, {0xE0000000, 0xFFFFFFFF, 0x100001000},
+    {0x100000000, 0x11FFFFFFF, 0x100000000},
+};
+constexpr uint64_t kGuestFileSize = 0x120000000;
+
+struct GuestLayout {
+  mem::FileMappingHandle handle = mem::kFileMappingHandleInvalid;
+  uint8_t* base = nullptr;
+  size_t mapped = 0;
+};
+
+void unmap_views(GuestLayout& g, size_t count) {
+  for (size_t i = 0; i < count; ++i) {
+    const auto& v = kGuestViews[i];
+    mem::UnmapFileView(g.handle, g.base + v.start, size_t(v.end - v.start + 1));
+  }
+}
+
+bool map_views_at(GuestLayout& g, uint8_t* base) {
+  const uint64_t gran_mask = ~uint64_t(mem::allocation_granularity() - 1);
+  g.base = base;
+  for (size_t i = 0; i < std::size(kGuestViews); ++i) {
+    const auto& v = kGuestViews[i];
+    void* want = base + v.start;
+    void* got = mem::MapFileView(g.handle, want, size_t(v.end - v.start + 1), mem::PageAccess::kReadWrite,
+                                 size_t(v.target & gran_mask));
+    if (got != want) {
+      if (got) mem::UnmapFileView(g.handle, got, size_t(v.end - v.start + 1));
+      unmap_views(g, i);
+      return false;
+    }
+  }
+  g.mapped = std::size(kGuestViews);
+  return true;
+}
+
+}  // namespace
+
+int main() {
+  harness::open("runtime", "ps4-recomp ReXGlue core runtime test");
+  info("memory", std::format("page {} bytes, allocation granularity {} bytes, writable+executable {}",
+                             mem::page_size(), mem::allocation_granularity(),
+                             mem::IsWritableExecutableMemorySupported() ? "supported" : "not supported"));
+  info("cpu", std::format("{} logical processors", thr::logical_processor_count()));
+
+  // ---- clocks and waits ----
+  check("clock: frequency set, ticks advance over a 20 ms sleep", [] {
+    const uint64_t f = rex::chrono::Clock::QueryHostTickFrequency();
+    const uint64_t a = rex::chrono::Clock::QueryHostTickCount();
+    thr::Sleep(20ms);
+    const uint64_t b = rex::chrono::Clock::QueryHostTickCount();
+    const double ms = f ? double(b - a) * 1000.0 / double(f) : 0;
+    return Result{f > 0 && b > a && ms >= 15 && ms < 500, std::format("{} Hz, slept {:.2f} ms", f, ms)};
+  });
+  {
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < 50; ++i) thr::Sleep(1ms);
+    const double avg = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 50;
+    info("Sleep(1 ms) precision", std::format("average {:.3f} ms over 50", avg));
+  }
+  check("event and semaphore: signalled from another thread, timeout when not", [] {
+    auto ev = thr::Event::CreateAutoResetEvent(false);
+    auto sem = thr::Semaphore::Create(0, 4);
+    std::thread t([&] {
+      std::this_thread::sleep_for(10ms);
+      ev->Set();
+      sem->Release(2, nullptr);
+    });
+    auto r1 = thr::Wait(ev.get(), false, 2000ms);
+    auto r2 = thr::Wait(sem.get(), false, 2000ms);
+    auto r3 = thr::Wait(sem.get(), false, 2000ms);
+    auto r4 = thr::Wait(sem.get(), false, 20ms);
+    t.join();
+    bool ok = r1 == thr::WaitResult::kSuccess && r2 == thr::WaitResult::kSuccess &&
+              r3 == thr::WaitResult::kSuccess && r4 == thr::WaitResult::kTimeout;
+    return Result{ok, ok ? "set, 2 releases, then timeout" : "wrong wait results"};
+  });
+
+  // ---- threads ----
+  check("threads: 64 at once with 256 KiB stacks, named, all run", [] {
+    std::atomic<int> ran{0};
+    std::vector<std::unique_ptr<thr::Thread>> ts;
+    thr::Thread::CreationParameters p;
+    p.stack_size = 256 * 1024;
+    for (int i = 0; i < 64; ++i) {
+      auto t = thr::Thread::Create(p, [&] { ran++; thr::Sleep(50ms); });
+      if (!t) break;
+      t->set_name(std::format("rt-{}", i));
+      ts.push_back(std::move(t));
+    }
+    const std::string name = ts.empty() ? "" : ts.back()->name();
+    for (auto& t : ts) thr::Wait(t.get(), false, 5000ms);
+    bool ok = ts.size() == 64 && ran == 64 && name == "rt-63";
+    return Result{ok, std::format("created {}, ran {}, last name '{}'", ts.size(), int(ran), name)};
+  });
+  {
+    std::atomic<bool> stop{false};
+    std::vector<std::unique_ptr<thr::Thread>> ts;
+    thr::Thread::CreationParameters p;
+    p.stack_size = 256 * 1024;
+    while (ts.size() < 512) {
+      auto t = thr::Thread::Create(p, [&] { while (!stop) thr::Sleep(5ms); });
+      if (!t) break;
+      ts.push_back(std::move(t));
+    }
+    stop = true;
+    for (auto& t : ts) thr::Wait(t.get(), false, 5000ms);
+    info("thread limit", std::format("{} threads alive at once (stopped trying at 512)", ts.size()));
+  }
+  check("thread priority set and read back", [] {
+    std::atomic<bool> stop{false};
+    auto t = thr::Thread::Create({}, [&] { while (!stop) thr::Sleep(1ms); });
+    if (!t) return Result{false, "create failed"};
+    const int before = t->priority();
+    t->set_priority(1);
+    const int after = t->priority();
+    stop = true;
+    thr::Wait(t.get(), false, 2000ms);
+    return Result{true, std::format("before {}, after set 1: {} (informational)", before, after)};
+  });
+  check("user callback queued to an alertable thread runs on that thread", [] {
+    std::atomic<bool> stop{false};
+    std::atomic<uint32_t> tid{0}, cb_tid{0};
+    auto t = thr::Thread::Create({}, [&] {
+      tid = thr::current_thread_id();
+      while (!stop) thr::AlertableSleep(10ms);
+    });
+    if (!t) return Result{false, "create failed"};
+    while (!tid) thr::Sleep(1ms);
+    t->QueueUserCallback([&] { cb_tid = thr::current_thread_id(); });
+    for (int i = 0; i < 200 && !cb_tid; ++i) thr::Sleep(5ms);
+    stop = true;
+    thr::Wait(t.get(), false, 2000ms);
+    return Result{cb_tid != 0 && cb_tid == tid, std::format("thread {}, callback ran on {}", uint32_t(tid), uint32_t(cb_tid))};
+  });
+  check("suspend stops a busy thread, resume restarts it", [] {
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> n{0};
+    auto t = thr::Thread::Create({}, [&] { while (!stop) n++; });
+    if (!t) return Result{false, "create failed"};
+    thr::Sleep(20ms);
+    bool s = t->Suspend();
+    thr::Sleep(10ms);
+    const uint64_t a = n;
+    thr::Sleep(50ms);
+    const uint64_t b = n;
+    bool r = t->Resume();
+    thr::Sleep(20ms);
+    const uint64_t c = n;
+    stop = true;
+    thr::Wait(t.get(), false, 2000ms);
+    bool ok = s && r && a == b && c > b;
+    return Result{ok, std::format("suspend {}, frozen {}, resume {}, advanced {}", s, a == b, r, c > b)};
+  });
+  check("repeating 10 ms timer over 300 ms", [] {
+    std::atomic<int> n{0};
+    auto timer = thr::HighResolutionTimer::CreateRepeating(10ms, [&] { n++; });
+    thr::Sleep(300ms);
+    timer.reset();
+    return Result{n >= 15 && n <= 45, std::format("{} callbacks (30 ideal)", int(n))};
+  });
+  check("fibers: convert, create, switch there and back twice", [] {
+    static std::atomic<int> steps{0};
+    static thr::Fiber* main_fiber = nullptr;
+    main_fiber = thr::Fiber::ConvertCurrentThread();
+    if (!main_fiber) return Result{false, "ConvertCurrentThread failed"};
+    thr::Fiber* f = thr::Fiber::Create(256 * 1024, [](void*) {
+      steps = 1;
+      thr::Fiber::SwitchTo(main_fiber);
+      steps = 2;
+      thr::Fiber::SwitchTo(main_fiber);
+    }, nullptr);
+    if (!f) return Result{false, "Create failed"};
+    thr::Fiber::SwitchTo(f);
+    const int first = steps;
+    thr::Fiber::SwitchTo(f);
+    const int second = steps;
+    f->Destroy();
+    main_fiber->Destroy();
+    return Result{first == 1 && second == 2, std::format("steps {} then {}", first, second)};
+  });
+
+  // ---- memory ----
+  check("reserve 64 MiB, commit 4 KiB pages, protect and query", [] {
+    const size_t len = 64 * kMiB;
+    auto* base = static_cast<uint8_t*>(mem::AllocFixed(nullptr, len, mem::AllocationType::kReserve, mem::PageAccess::kNoAccess));
+    if (!base) return Result{false, "reserve failed"};
+    std::string t;
+    bool ok = mem::AllocFixed(base + 4096, 4096, mem::AllocationType::kCommit, mem::PageAccess::kReadWrite) == base + 4096;
+    t += std::format("commit@4K {} ", ok ? "ok" : "FAILED");
+    if (ok) {
+      std::memset(base + 4096, 0x5A, 4096);
+      mem::PageAccess old = mem::PageAccess::kNoAccess, now = mem::PageAccess::kNoAccess;
+      bool p = mem::Protect(base + 4096, 4096, mem::PageAccess::kReadOnly, &old);
+      size_t qlen = 4096;
+      bool q = mem::QueryProtect(base + 4096, qlen, now);
+      t += std::format("protect {} (old {}), query {} -> {} ", p, access_name(old), q, access_name(now));
+      ok &= p && q && now == mem::PageAccess::kReadOnly && old == mem::PageAccess::kReadWrite;
+      ok &= mem::DeallocFixed(base + 4096, 4096, mem::DeallocationType::kDecommit);
+    }
+    ok &= mem::DeallocFixed(base, len, mem::DeallocationType::kRelease);
+    return Result{ok, t};
+  });
+
+  harness::running("ReXGlue exception handler (a crash here: the signal context bridge is wrong)");
+  rex::ExceptionHandler::Install(on_exception, nullptr);
+  auto* region = static_cast<uint8_t*>(mem::AllocFixed(nullptr, 64 * 1024, mem::AllocationType::kReserveCommit, mem::PageAccess::kReadWrite));
+  if (!region) {
+    check("allocate a 64 KiB region", [] { return Result{false, "AllocFixed failed"}; });
+  } else {
+    g_watch.lo = reinterpret_cast<uintptr_t>(region);
+    g_watch.hi = reinterpret_cast<uintptr_t>(region) + 64 * 1024;
+    check("exception handler: fault address, pc, write, resume with a modified rax (main thread)", [&] {
+      mem::Protect(region, 64 * 1024, mem::PageAccess::kNoAccess, nullptr);
+      bool f = probe_faults(region + 8);
+      bool ok = f && g_watch.fault_address == reinterpret_cast<uint64_t>(region + 8) && g_watch.was_write;
+      return Result{ok, std::format("faulted {}, address {}, write {}", f,
+                                    g_watch.fault_address == reinterpret_cast<uint64_t>(region + 8) ? "ok" : "WRONG",
+                                    bool(g_watch.was_write))};
+    });
+    check("exception handler: same on a rex::thread::Thread", [&] {
+      std::atomic<int> f{-1};
+      auto t = thr::Thread::Create({}, [&] { f = probe_faults(region + 64) ? 1 : 0; });
+      if (!t) return Result{false, "create failed"};
+      thr::Wait(t.get(), false, 5000ms);
+      return Result{f == 1, f == 1 ? "faulted and resumed" : std::format("result {}", int(f))};
+    });
+    // ReXGlue's guest heaps use 4 KiB pages; the PS4's pages are 16 KiB. Protect only the second
+    // 4 KiB and see whether its neighbours are still writable.
+    harness::running("4 KiB protection granularity");
+    mem::Protect(region, 64 * 1024, mem::PageAccess::kReadWrite, nullptr);
+    mem::Protect(region + 4096, 4096, mem::PageAccess::kNoAccess, nullptr);
+    const bool below = probe_faults(region), inside = probe_faults(region + 4096), above = probe_faults(region + 8192);
+    info("4 KiB protection", std::format("first 4K faults {}, protected 4K faults {}, third 4K faults {} ({})",
+                                         below, inside, above,
+                                         !below && inside && !above ? "exact 4 KiB" : "NOT 4 KiB granular"));
+    mem::Protect(region, 64 * 1024, mem::PageAccess::kReadWrite, nullptr);
+    mem::DeallocFixed(region, 64 * 1024, mem::DeallocationType::kRelease);
+  }
+  rex::ExceptionHandler::Uninstall(on_exception, nullptr);
+
+  // ---- the guest address space exactly as ReXGlue builds it ----
+  harness::running("guest memory: 4.5 GiB mapping, 9 aliased views");
+  check("guest memory: ReXGlue's 4.5 GiB mapping with 9 aliased views", [] {
+    GuestLayout g;
+    const size_t gran = mem::allocation_granularity();
+    const size_t size = (kGuestFileSize + gran + gran - 1) / gran * gran;
+    const std::string name = std::format("ps4r_guest_{}", rex::chrono::Clock::QueryHostTickCount());
+    g.handle = mem::CreateFileMappingHandle(name, size, mem::PageAccess::kReadWrite, false);
+    if (g.handle == mem::kFileMappingHandleInvalid) return Result{false, "CreateFileMappingHandle failed"};
+    int bit = 0;
+    for (int n = 32; n < 64 && !g.mapped; ++n)
+      if (map_views_at(g, reinterpret_cast<uint8_t*>(1ull << n))) bit = n;
+    if (!g.mapped) {
+      mem::CloseFileMappingHandle(g.handle, name);
+      return Result{false, "no base 2^32..2^63 fits all views"};
+    }
+    // 0xA0001000 (physical 64K view), 0xE0000000 (physical 4K view, +0x1000) and the raw
+    // physical view at 0x100001000 are the same byte.
+    g.base[0xA0001000] = 0x5A;
+    const bool alias = g.base[0xE0000000] == 0x5A && g.base[0x100001000] == 0x5A;
+    g.base[0x90000010] = 0x3C;  // xex 4K view aliases the xex 64K view
+    const bool alias2 = g.base[0x80000010] == 0x3C;
+    unmap_views(g, g.mapped);
+    mem::CloseFileMappingHandle(g.handle, name);
+    return Result{alias && alias2, std::format("base 2^{}, physical aliases {}, xex aliases {}", bit,
+                                               alias ? "ok" : "WRONG", alias2 ? "ok" : "WRONG")};
+  });
+
+#if defined(__ORBIS__)
+  // The PS4's own way to see one memory at two addresses, if ReXGlue's way is not available.
+  harness::running("PS4 direct memory mapped twice");
+  {
+    info("PS4 memory", std::format("direct memory {} MiB", sceKernelGetDirectMemorySize() / kMiB));
+    off_t phys = 0;
+    const size_t len = 16 * kMiB;
+    int rc = sceKernelAllocateDirectMemory(0, off_t(sceKernelGetDirectMemorySize()), len, 64 * 1024, ORBIS_KERNEL_WB_ONION, &phys);
+    std::string r = std::format("allocate rc {:#x}", uint32_t(rc));
+    if (rc == 0) {
+      void* a = nullptr;
+      void* b = nullptr;
+      int ra = sceKernelMapDirectMemory(&a, len, ORBIS_KERNEL_PROT_CPU_RW, 0, phys, 64 * 1024);
+      int rb = sceKernelMapDirectMemory(&b, len, ORBIS_KERNEL_PROT_CPU_RW, 0, phys, 64 * 1024);
+      r += std::format(", map 1 rc {:#x}, map 2 rc {:#x}", uint32_t(ra), uint32_t(rb));
+      if (ra == 0 && rb == 0 && a != b) {
+        static_cast<volatile uint8_t*>(a)[123] = 0x77;
+        r += static_cast<volatile uint8_t*>(b)[123] == 0x77 ? ", the two mappings ALIAS" : ", the two mappings do not alias";
+      }
+      if (ra == 0) sceKernelMunmap(a, len);
+      if (rb == 0) sceKernelMunmap(b, len);
+      sceKernelReleaseDirectMemory(phys, len);
+    }
+    info("PS4 direct memory mapped twice", r);
+  }
+#endif
+
+  return harness::finish("runtime test");
+}

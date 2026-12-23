@@ -29,11 +29,8 @@
 #include <ucontext.h>
 #include <unistd.h>
 
+#include "../common/fault_probe.h"
 #include "../common/harness.h"
-
-#if !defined(__x86_64__)
-#error the fault probe is x86-64 assembly
-#endif
 
 #if defined(__linux__)
 #define PLATFORM_LINUX_CONTEXT 1
@@ -62,21 +59,6 @@ static_assert(offsetof(ucontext_t, uc_flags) == offsetof(bsd::Ucontext, uc_flags
 static_assert(sizeof(ucontext_t) == sizeof(bsd::Ucontext));
 #endif
 
-// The faulting store has a known address and a known resume point: the handler moves rip to
-// ps4r_fault_resume and puts a magic value in rax, which the function then returns.
-asm(R"(
-  .text
-  .globl ps4r_fault_probe
-  .type ps4r_fault_probe,@function
-ps4r_fault_probe:
-  movl $0x1234, (%rdi)
-  .globl ps4r_fault_resume
-ps4r_fault_resume:
-  ret
-  .size ps4r_fault_probe, .-ps4r_fault_probe
-)");
-extern "C" long ps4r_fault_probe(volatile int* target);
-extern "C" char ps4r_fault_resume[];
 
 namespace {
 

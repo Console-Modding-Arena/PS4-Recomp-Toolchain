@@ -28,21 +28,10 @@ jobs:
         with:
           pins: ${{ steps.env.outputs.pins }}
 
-      - uses: actions/checkout@v4
+      - uses: ./.github/actions/rexglue-src
         with:
-          repository: rexglue/rexglue-sdk
           ref: ${{ env.REXGLUE_REF }}
-          path: .rexglue
-
-      - name: Submodules and patches
-        run: |
-          set -euo pipefail
-          cd .rexglue
-          for m in $REXGLUE_SUBMODULES; do
-            git submodule update --init --depth 1 "thirdparty/$m"
-          done
-          cd ..
-          scripts/apply-patches.sh .rexglue rexglue/patches
+          submodules: ${{ env.REXGLUE_SUBMODULES }}
 
       - name: Configure
         run: |
@@ -59,8 +48,8 @@ jobs:
       - name: Build rexcore (all errors in one pass)
         run: |
           set -uo pipefail
-          ninja -C build-rex -k 0 rexcore > build-rex/rexcore-build.log 2>&1
-          rc=$?
+          rc=0
+          ninja -C build-rex -k 0 rexcore > build-rex/rexcore-build.log 2>&1 || rc=$?
           grep -E 'error:' build-rex/rexcore-build.log | sort | uniq -c | sort -rn | head -60 || true
           echo "errors: $(grep -c 'error:' build-rex/rexcore-build.log || true)"
           tail -5 build-rex/rexcore-build.log
@@ -72,6 +61,28 @@ jobs:
           name: rexcore-build-log
           path: build-rex/rexcore-build.log
           if-no-files-found: ignore
+
+  runtime-linux:
+    name: runtime test on Linux (checks the test itself)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/clang22
+        with:
+          host-libcxx: "true"
+      - uses: ./.github/actions/rexglue-src
+        with:
+          ref: ${{ env.REXGLUE_REF }}
+          submodules: ${{ env.REXGLUE_SUBMODULES }}
+      - name: Build and run
+        run: |
+          set -euo pipefail
+          cmake -S tests/runtime -B build-rt -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_CXX_FLAGS="-stdlib=libc++" \
+            -DREXGLUE_DIR="$PWD/.rexglue"
+          cmake --build build-rt
+          ./build-rt/runtime
 
   stack:
     name: our patches apply on top of WWE upstream's SDK patches
