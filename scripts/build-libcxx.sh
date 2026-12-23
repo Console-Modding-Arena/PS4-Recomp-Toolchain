@@ -56,7 +56,14 @@ ninja -C "$build" install-cxx install-cxxabi
 # using exceptions fails to link much later with a less obvious error.
 lib="$prefix/lib/libc++.a"
 [[ -s "$lib" ]] || die "no $lib"
-llvm-nm "$lib" 2>/dev/null | grep -q ' T __cxa_throw$' || die "$lib lacks __cxa_throw: libc++abi not merged"
-llvm-nm "$lib" 2>/dev/null | grep -q ' T .*__fs10filesystem' || die "$lib lacks std::filesystem"
+# Symbols to a file first: `llvm-nm | grep -q` fails under pipefail when grep exits early.
+syms="$build/libcxx-symbols.txt"
+llvm-nm "$lib" > "$syms" 2>/dev/null || true
+if ! grep -q ' T __cxa_throw$' "$syms"; then
+  grep -m5 '__cxa_throw' "$syms" >&2 || true
+  ls -l "$prefix/lib" >&2
+  die "$lib lacks __cxa_throw: libc++abi not merged"
+fi
+grep -q ' T .*__fs10filesystem' "$syms" || die "$lib lacks std::filesystem"
 [[ -f "$prefix/include/c++/v1/print" ]] || die "no <print> header: not a C++23 libc++"
 echo "build-libcxx: OK $lib ($(du -h "$lib" | cut -f1))"
