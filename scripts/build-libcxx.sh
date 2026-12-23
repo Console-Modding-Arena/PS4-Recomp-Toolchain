@@ -55,5 +55,6 @@ if ! grep -q ' T __cxa_throw$' "$syms"; then
   die "$lib lacks __cxa_throw: libc++abi not merged"
 fi
 grep -q ' T .*__fs10filesystem' "$syms" || die "$lib lacks std::filesystem"
+grep -q ' T __cxa_thread_atexit$' "$syms" || die "$lib lacks __cxa_thread_atexit (thread_local destructors)"
 [[ -f "$prefix/include/c++/v1/print" ]] || die "no <print> header: not a C++23 libc++"
 echo "build-libcxx: OK $lib ($(du -h "$lib" | cut -f1))"

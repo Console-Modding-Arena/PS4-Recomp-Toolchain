@@ -9,6 +9,7 @@
 //   faults         a write to a protected page: handler reads rip, the fault address and rdi from
 //                  the signal context, redirects rip and sets rax, and execution resumes there
 //   fibers         getcontext/makecontext/swapcontext with the FreeBSD layout on FreeBSD and PS4
+//   thread_local   destructors run when a thread exits
 //
 // Risky checks run last, each announced first, so a crash shows where it happened.
 #include <atomic>
@@ -174,6 +175,14 @@ Result mask_round_trip(int (*mask)(int, const sigset_t*, sigset_t*)) {
   return {ok, std::format("SIG_BLOCK={} SIG_UNBLOCK={} SIG_SETMASK={}: {}", SIG_BLOCK, SIG_UNBLOCK, SIG_SETMASK, trace)};
 }
 
+// ---- thread_local destructors (needs __cxa_thread_atexit) ----
+std::atomic<int> g_tls_dtors{0};
+struct TlsProbe {
+  int touched = 0;
+  ~TlsProbe() { g_tls_dtors++; }
+};
+thread_local TlsProbe t_probe;
+
 // ---- semaphore posted from a signal handler ----
 sem_t g_sem;
 void on_usr1_post(int) { sem_post(&g_sem); }
@@ -226,6 +235,12 @@ int main() {
     int err = rc ? errno : 0;
     sem_destroy(&g_sem);
     return Result{rc == 0, rc == 0 ? "posted and received" : std::format("sem_timedwait errno {}", err)};
+  });
+
+  check("thread_local destructors run at thread exit", [] {
+    g_tls_dtors = 0;
+    for (int i = 0; i < 4; ++i) std::thread([] { t_probe.touched = 1; }).join();
+    return Result{g_tls_dtors == 4, std::format("{} of 4 destructors ran", int(g_tls_dtors))};
   });
 
   // ---- risky from here ----
