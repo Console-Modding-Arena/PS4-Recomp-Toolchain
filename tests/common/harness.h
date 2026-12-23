@@ -48,6 +48,9 @@ inline void emit(std::string_view line) {
 }
 
 inline void open(std::string_view name, std::string_view banner) {
+  if (g_log && g_log != stdout) std::fclose(g_log);  // the suite runs several tests in turn
+  g_log = nullptr;
+  g_pass = g_fail = 0;
   g_name = name;
   std::error_code ec;
   std::filesystem::create_directories(test_dir(), ec);
@@ -91,12 +94,13 @@ inline void notify(const std::string& msg) {
 #endif
 }
 
-// Prints the summary; on the PS4 stays alive so the notification shows (close from the PS button).
+// Prints the summary and returns 0/1. A standalone test on the PS4 then stays alive so the
+// notification shows (close from the PS button); inside the suite (HARNESS_SUITE) the suite does.
 inline int finish(std::string_view title) {
   const std::string summary = std::format("{}: {} passed, {} failed", title, g_pass, g_fail);
   emit(std::format("DONE {}", summary));
   notify(std::format("{} (log: {}/{}.txt)", summary, test_dir().string(), g_name));
-#if defined(__ORBIS__)
+#if defined(__ORBIS__) && !defined(HARNESS_SUITE)
   for (;;) sleep(1);
 #else
   return g_fail == 0 ? 0 : 1;

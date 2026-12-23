@@ -1,0 +1,121 @@
+# The one hardware package (tests/suite: the C++23, platform and runtime tests): run on Linux, with
+# the crash-resume logic checked, then built and packaged for the PS4.
+name: hw-suite
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+env:
+  REXGLUE_REF: v0.10.0
+  REXGLUE_SUBMODULES: cli11 libmspack o1heap tomlplusplus simde xxHash spdlog fmt utfcpp
+
+jobs:
+  linux:
+    name: suite on Linux (checks the tests and the resume logic)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/clang22
+        with:
+          host-libcxx: "true"
+      - uses: ./.github/actions/rexglue-src
+        with:
+          ref: ${{ env.REXGLUE_REF }}
+          submodules: ${{ env.REXGLUE_SUBMODULES }}
+      - name: Build
+        run: |
+          set -euo pipefail
+          # Same instruction set as the PS4 (Jaguar), so the run exercises what the console will.
+          cmake -S tests/suite -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_C_FLAGS="-march=btver2" -DCMAKE_CXX_FLAGS="-stdlib=libc++ -march=btver2" \
+            -DREXGLUE_DIR="$PWD/.rexglue"
+          cmake --build build-host
+      - name: Run every test
+        run: |
+          set -euo pipefail
+          d="$(python3 -c 'import tempfile;print(tempfile.gettempdir())')/ps4-recomp-test"
+          rm -rf "$d"
+          ./build-host/suite
+      - name: A crash mid-run is skipped on the next launch
+        run: |
+          set -euo pipefail
+          d="$(python3 -c 'import tempfile;print(tempfile.gettempdir())')/ps4-recomp-test"
+          mkdir -p "$d"
+          printf 'start cxx23\ndone cxx23 0\nstart platform\n' > "$d/suite-progress.txt"
+          rc=0; ./build-host/suite > "$RUNNER_TEMP/resume.txt" || rc=$?
+          cat "$RUNNER_TEMP/resume.txt"
+          [ "$rc" -eq 1 ] || { echo "!! expected exit 1 (not all clean), got $rc" >&2; exit 1; }
+          grep -q '^CRASHED platform' "$RUNNER_TEMP/resume.txt" || { echo "!! platform not reported crashed" >&2; exit 1; }
+          grep -q '^CLEAN runtime' "$RUNNER_TEMP/resume.txt" || { echo "!! runtime did not run after the skip" >&2; exit 1; }
+          grep -q '^DONE platform test' "$RUNNER_TEMP/resume.txt" && { echo "!! platform ran again" >&2; exit 1; }
+          grep -q '^DONE C++23 test' "$RUNNER_TEMP/resume.txt" && { echo "!! cxx23 ran again" >&2; exit 1; }
+          # The round is complete now: the next launch starts over and runs everything.
+          ./build-host/suite > "$RUNNER_TEMP/again.txt"
+          grep -q '^DONE suite: 3 of 3 tests clean' "$RUNNER_TEMP/again.txt"
+          echo "OK: crash skipped, rest ran, next launch started over"
+
+  ps4:
+    name: suite for the PS4 (one package)
+    needs: linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/clang22
+      - id: env
+        uses: ./.github/actions/ps4-env
+      - uses: ./.github/actions/libcxx-ps4
+        with:
+          pins: ${{ steps.env.outputs.pins }}
+      - uses: ./.github/actions/rexglue-src
+        with:
+          ref: ${{ env.REXGLUE_REF }}
+          submodules: ${{ env.REXGLUE_SUBMODULES }}
+      - name: Build the suite for the PS4
+        run: |
+          set -euo pipefail
+          cmake -S tests/suite -B build-suite -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$GITHUB_WORKSPACE/toolchain/ps4-cxx23.cmake" \
+            -DORBIS_KIT_DIR="$ORBIS_KIT_DIR" -DPS4_LIBCXX="$PS4_LIBCXX" \
+            -DREXGLUE_DIR="$PWD/.rexglue" -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+          rc=0
+          cmake --build build-suite -- -k 0 > "$RUNNER_TEMP/suite-build.log" 2>&1 || rc=$?
+          grep -E 'error:|undefined symbol' "$RUNNER_TEMP/suite-build.log" | sort | uniq -c | sort -rn | head -60 || true
+          tail -3 "$RUNNER_TEMP/suite-build.log"
+          exit $rc
+
+      # The old libc++ 11 must not leak in: not its headers, not its library. And the binary must
+      # carry code that only libc++ 22 has (std::print's terminal check).
+      - name: No libc++ 11 in the build
+        run: |
+          set -euo pipefail
+          sdk_cxx="$OO_PS4_TOOLCHAIN/include/c++/v1"
+          if grep -q -- "$sdk_cxx" build-suite/compile_commands.json; then
+            echo "!! compile uses the SDK's libc++ 11 headers ($sdk_cxx)" >&2; exit 1
+          fi
+          if grep -qE -- '(^|\s)-lc\+\+(\s|$)|lib/libc\+\+\.a' <(grep -h 'LINK_LIBRARIES\|LINK_FLAGS' build-suite/build.ninja | grep -v "$PS4_LIBCXX"); then
+            echo "!! link pulls in the SDK's libc++" >&2; exit 1
+          fi
+          elf="$(find build-suite -name 'suite' -type f -o -name 'suite.elf' -type f | head -1)"
+          [ -n "$elf" ] || { echo "!! no linked ELF found" >&2; exit 1; }
+          llvm-nm -C "$elf" > "$RUNNER_TEMP/suite.syms"  # to a file: grep -q + pipefail breaks the pipe
+          grep -q '__is_posix_terminal' "$RUNNER_TEMP/suite.syms" \
+            || { echo "!! $elf has no libc++ 22 print support linked" >&2; exit 1; }
+          echo "OK: $elf built against our libc++ only"
+
+      - id: pkg
+        uses: ./.github/actions/ps4-package
+        with:
+          eboot: build-suite/eboot.bin
+          title-id: CMAR00003
+          title: Recomp Hardware Suite
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hw-suite-ps4
+          path: ${{ steps.pkg.outputs.pkg }}
+          if-no-files-found: error

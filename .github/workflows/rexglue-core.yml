@@ -62,29 +62,6 @@ jobs:
           path: build-rex/rexcore-build.log
           if-no-files-found: ignore
 
-  runtime-linux:
-    name: runtime test on Linux (checks the test itself)
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ./.github/actions/clang22
-        with:
-          host-libcxx: "true"
-      - uses: ./.github/actions/rexglue-src
-        with:
-          ref: ${{ env.REXGLUE_REF }}
-          submodules: ${{ env.REXGLUE_SUBMODULES }}
-      - name: Build and run
-        run: |
-          set -euo pipefail
-          cmake -S tests/runtime -B build-rt -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_C_FLAGS="-march=btver2" -DCMAKE_CXX_FLAGS="-stdlib=libc++ -march=btver2" \
-            -DREXGLUE_DIR="$PWD/.rexglue"
-          cmake --build build-rt
-          # Same instruction set as the PS4 (Jaguar), so the run exercises what the console will.
-          ./build-rt/runtime
-
   stack:
     name: our patches apply on top of WWE upstream's SDK patches
     runs-on: ubuntu-latest
