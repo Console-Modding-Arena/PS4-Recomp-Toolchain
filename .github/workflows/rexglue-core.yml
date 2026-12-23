@@ -10,6 +10,8 @@ on:
 
 env:
   REXGLUE_REF: v0.10.0
+  # WWE All Stars Recomp v2.0.0 (BSD-3): its 29 SDK patches must keep applying under ours.
+  WWE_UPSTREAM_REF: 9c265f1b6ff1b2b30c4e88d00f48ae86e45f8e32
   # Only what a core-only build reads (see the REXGLUE_CORE_ONLY list in thirdparty/CMakeLists.txt).
   REXGLUE_SUBMODULES: cli11 libmspack o1heap tomlplusplus simde xxHash spdlog fmt utfcpp
 
@@ -70,3 +72,39 @@ jobs:
           name: rexcore-build-log
           path: build-rex/rexcore-build.log
           if-no-files-found: ignore
+
+  stack:
+    name: our patches apply on top of WWE upstream's SDK patches
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: rexglue/rexglue-sdk
+          ref: ${{ env.REXGLUE_REF }}
+          path: .rexglue
+      - uses: actions/checkout@v4
+        with:
+          repository: shaneomac1337/WWE-AllStars-Recomp
+          ref: ${{ env.WWE_UPSTREAM_REF }}
+          path: .wwe
+          sparse-checkout: |
+            patches
+            scripts/apply-vulkan-patches.ps1
+      - name: Upstream's patches in upstream's order, then ours
+        run: |
+          set -euo pipefail
+          # The order is the $patches list in upstream's apply script (later patches build on earlier ones).
+          sed -n '/^\$patches = @(/,/)$/p' .wwe/scripts/apply-vulkan-patches.ps1 \
+            | grep -oE 'rexglue-[a-z0-9-]+\.patch' > "$RUNNER_TEMP/order.txt"
+          n="$(wc -l < "$RUNNER_TEMP/order.txt")"
+          [ "$n" -gt 0 ] || { echo "!! found no patch list in upstream's apply script" >&2; exit 1; }
+          while read -r p; do
+            git -C .rexglue apply "$GITHUB_WORKSPACE/.wwe/patches/$p" || { echo "!! upstream $p failed" >&2; exit 1; }
+          done < "$RUNNER_TEMP/order.txt"
+          echo "applied $n upstream patches"
+          for p in rexglue/patches/*.patch; do
+            git -C .rexglue apply --check "$GITHUB_WORKSPACE/$p" || { echo "!! $p conflicts with upstream's patches" >&2; exit 1; }
+            echo "OK: $p applies on top"
+          done
