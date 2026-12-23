@@ -65,7 +65,7 @@ index 9b3cdf5..7e3ff1c 100644
      include(cmake/rexglue_install.cmake)
  else()
 diff --git a/include/rex/chrono/chrono.h b/include/rex/chrono/chrono.h
-index d876846..5aa2c08 100644
+index d876846..3377065 100644
 --- a/include/rex/chrono/chrono.h
 +++ b/include/rex/chrono/chrono.h
 @@ -116,8 +116,9 @@ using XSystemClock = detail::NtSystemClock<detail::Domain::Guest>;
@@ -74,9 +74,9 @@ index d876846..5aa2c08 100644
  
 -#ifdef __APPLE__
 -// Apple libc++ does not expose clock_time_conversion or clock_cast.
-+#if defined(__APPLE__) || defined(__ORBIS__)
-+// Apple libc++ does not expose clock_time_conversion or clock_cast; nor does the LLVM libc++
-+// the PS4 build uses.
++#if !defined(__cpp_lib_chrono) || __cpp_lib_chrono < 201907L
++// libc++ (Apple's, and LLVM's as used for the PS4 and Linux/libc++ builds) does not expose
++// clock_time_conversion or clock_cast; the feature macro says so. libstdc++ and MSVC do.
  template <class, class>
  struct clock_time_conversion {};
  

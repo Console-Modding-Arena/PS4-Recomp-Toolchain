@@ -59,15 +59,15 @@ struct Watch {
   std::atomic<bool> was_write{false};
 } g_watch;
 
-bool on_exception(rex::Exception* ex, void*) {
-  if (ex->code() != rex::Exception::Code::kAccessViolation) return false;
+bool on_exception(rex::arch::Exception* ex, void*) {
+  if (ex->code() != rex::arch::Exception::Code::kAccessViolation) return false;
   const uint64_t addr = ex->fault_address();
   if (addr < g_watch.lo || addr >= g_watch.hi) return false;
   if (ex->pc() != reinterpret_cast<uint64_t>(&ps4r_fault_probe)) return false;
   g_watch.faults++;
   g_watch.fault_address = addr;
   g_watch.pc = ex->pc();
-  g_watch.was_write = ex->access_violation_operation() == rex::Exception::AccessViolationOperation::kWrite;
+  g_watch.was_write = ex->access_violation_operation() == rex::arch::Exception::AccessViolationOperation::kWrite;
   ex->set_resume_pc(reinterpret_cast<uint64_t>(ps4r_fault_resume));
   ex->ModifyIntRegister(0) = kMagic;  // rax
   return true;
@@ -293,7 +293,7 @@ int main() {
   });
 
   harness::running("ReXGlue exception handler (a crash here: the signal context bridge is wrong)");
-  rex::ExceptionHandler::Install(on_exception, nullptr);
+  rex::arch::ExceptionHandler::Install(on_exception, nullptr);
   auto* region = static_cast<uint8_t*>(mem::AllocFixed(nullptr, 64 * 1024, mem::AllocationType::kReserveCommit, mem::PageAccess::kReadWrite));
   if (!region) {
     check("allocate a 64 KiB region", [] { return Result{false, "AllocFixed failed"}; });
@@ -327,7 +327,7 @@ int main() {
     mem::Protect(region, 64 * 1024, mem::PageAccess::kReadWrite, nullptr);
     mem::DeallocFixed(region, 64 * 1024, mem::DeallocationType::kRelease);
   }
-  rex::ExceptionHandler::Uninstall(on_exception, nullptr);
+  rex::arch::ExceptionHandler::Uninstall(on_exception, nullptr);
 
   // ---- the guest address space exactly as ReXGlue builds it ----
   harness::running("guest memory: 4.5 GiB mapping, 9 aliased views");
