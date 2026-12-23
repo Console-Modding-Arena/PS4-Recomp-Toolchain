@@ -64,6 +64,109 @@ index 9b3cdf5..7e3ff1c 100644
      include(cmake/rexglue_devenv.cmake)
      include(cmake/rexglue_install.cmake)
  else()
+diff --git a/include/rex/chrono/chrono.h b/include/rex/chrono/chrono.h
+index d876846..5aa2c08 100644
+--- a/include/rex/chrono/chrono.h
++++ b/include/rex/chrono/chrono.h
+@@ -116,8 +116,9 @@ using XSystemClock = detail::NtSystemClock<detail::Domain::Guest>;
+ 
+ namespace std::chrono {
+ 
+-#ifdef __APPLE__
+-// Apple libc++ does not expose clock_time_conversion or clock_cast.
++#if defined(__APPLE__) || defined(__ORBIS__)
++// Apple libc++ does not expose clock_time_conversion or clock_cast; nor does the LLVM libc++
++// the PS4 build uses.
+ template <class, class>
+ struct clock_time_conversion {};
+ 
+diff --git a/include/rex/platform.h b/include/rex/platform.h
+index e90418d..a506cab 100644
+--- a/include/rex/platform.h
++++ b/include/rex/platform.h
+@@ -32,6 +32,9 @@
+ #define REX_PLATFORM_MAC 1
+ #elif defined(WIN32) || defined(_WIN32)
+ #define REX_PLATFORM_WIN32 1
++#elif defined(__ORBIS__)
++// PS4: FreeBSD-derived kernel, musl libc (OpenOrbis SDK). POSIX code paths, BSD flavoured.
++#define REX_PLATFORM_PS4 1
+ #elif defined(__ANDROID__)
+ #define REX_PLATFORM_ANDROID 1
+ #define REX_PLATFORM_LINUX 1
+@@ -53,6 +56,9 @@
+ #ifndef REX_PLATFORM_ANDROID
+ #define REX_PLATFORM_ANDROID 0
+ #endif
++#ifndef REX_PLATFORM_PS4
++#define REX_PLATFORM_PS4 0
++#endif
+ #ifndef REX_PLATFORM_GNU_LINUX
+ #define REX_PLATFORM_GNU_LINUX 0
+ #endif
+diff --git a/include/rex/platform/dynlib.h b/include/rex/platform/dynlib.h
+index e3fc40d..9e29ebc 100644
+--- a/include/rex/platform/dynlib.h
++++ b/include/rex/platform/dynlib.h
+@@ -71,6 +71,14 @@ inline constexpr const char* kVulkanLoader = "libvulkan.1.dylib";
+ inline constexpr const char* kRenderDoc = "librenderdoc.dylib";
+ inline constexpr const char* kSpirvToolsSdkPath = "lib/libSPIRV-Tools-shared.dylib";
+ 
++#elif REX_PLATFORM_PS4
++
++// No dynamic loading on the PS4: Vulkan is linked statically (orbis-porting-kit vkloader) and
++// RenderDoc/SPIRV-Tools are not available. Empty names make a load attempt fail cleanly.
++inline constexpr const char* kVulkanLoader = "";
++inline constexpr const char* kRenderDoc = "";
++inline constexpr const char* kSpirvToolsSdkPath = "";
++
+ #else
+ #error No library names provided for the target platform.
+ #endif
+diff --git a/include/rex/system/xthread.h b/include/rex/system/xthread.h
+index a72911e..f90b2fd 100644
+--- a/include/rex/system/xthread.h
++++ b/include/rex/system/xthread.h
+@@ -375,7 +375,7 @@ class XThread : public XObject {
+   uint32_t suspend_count();
+   X_STATUS Resume(uint32_t* out_suspend_count = nullptr);
+   X_STATUS Suspend(uint32_t* out_suspend_count = nullptr);
+-#if REX_PLATFORM_LINUX || REX_PLATFORM_MAC
++#if REX_PLATFORM_LINUX || REX_PLATFORM_MAC || REX_PLATFORM_PS4
+   // Increment suspend count and block until another thread resumes us.
+   uint32_t SelfSuspend();
+ #endif
+@@ -427,7 +427,7 @@ class XThread : public XObject {
+ 
+   int32_t priority_ = 0;
+ 
+-#if REX_PLATFORM_LINUX || REX_PLATFORM_MAC
++#if REX_PLATFORM_LINUX || REX_PLATFORM_MAC || REX_PLATFORM_PS4
+   std::mutex suspend_mutex_;
+   std::condition_variable suspend_cv_;
+ #endif
+diff --git a/include/rex/thread/fiber.h b/include/rex/thread/fiber.h
+index 352af67..73719e1 100644
+--- a/include/rex/thread/fiber.h
++++ b/include/rex/thread/fiber.h
+@@ -14,7 +14,7 @@
+ #include <rex/platform.h>
+ #include <cstddef>
+ 
+-#if REX_PLATFORM_LINUX || REX_PLATFORM_MAC
++#if REX_PLATFORM_LINUX || REX_PLATFORM_MAC || REX_PLATFORM_PS4
+ #if REX_PLATFORM_MAC && !defined(_XOPEN_SOURCE)
+ // Darwin hides the deprecated ucontext APIs unless _XOPEN_SOURCE is defined
+ // before including <ucontext.h>.
+@@ -56,7 +56,7 @@ struct Fiber {
+ #if REX_PLATFORM_WIN32
+   void* handle_ = nullptr;
+   bool is_thread_fiber_ = false;
+-#elif REX_PLATFORM_LINUX || REX_PLATFORM_MAC
++#elif REX_PLATFORM_LINUX || REX_PLATFORM_MAC || REX_PLATFORM_PS4
+   ucontext_t context_{};
+   std::vector<uint8_t> stack_;
+   void (*entry_)(void*) = nullptr;
 diff --git a/src/core/CMakeLists.txt b/src/core/CMakeLists.txt
 index 1ddafd0..db33247 100644
 --- a/src/core/CMakeLists.txt
@@ -77,6 +180,656 @@ index 1ddafd0..db33247 100644
      # Linux and macOS/Darwin share the POSIX sources; Darwin-specific behavior
      # is selected inside them with #if defined(__APPLE__).
      target_sources(rexcore PRIVATE
+diff --git a/src/core/atomic_posix.cpp b/src/core/atomic_posix.cpp
+index 378aa4b..0336aed 100644
+--- a/src/core/atomic_posix.cpp
++++ b/src/core/atomic_posix.cpp
+@@ -1,7 +1,7 @@
+ #include <rex/platform.h>
+ #include <rex/thread/atomic.h>
+ 
+-static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only");
++static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC || REX_PLATFORM_PS4, "This file is POSIX-only");
+ 
+ namespace rex::thread {
+ 
+diff --git a/src/core/clock_posix.cpp b/src/core/clock_posix.cpp
+index 00f2382..9cb0256 100644
+--- a/src/core/clock_posix.cpp
++++ b/src/core/clock_posix.cpp
+@@ -10,7 +10,7 @@
+ #include <rex/chrono/clock.h>
+ #include <rex/platform.h>
+ 
+-static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only");
++static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC || REX_PLATFORM_PS4, "This file is POSIX-only");
+ 
+ #include <sys/time.h>
+ 
+diff --git a/src/core/dynlib_posix.cpp b/src/core/dynlib_posix.cpp
+index fcfd6c9..e66b344 100644
+--- a/src/core/dynlib_posix.cpp
++++ b/src/core/dynlib_posix.cpp
+@@ -1,7 +1,7 @@
+ #include <rex/platform.h>
+ #include <rex/platform/dynlib.h>
+ 
+-static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only");
++static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC || REX_PLATFORM_PS4, "This file is POSIX-only");
+ 
+ #include <dlfcn.h>
+ 
+diff --git a/src/core/exception_handler_posix.cpp b/src/core/exception_handler_posix.cpp
+index 8b1c76a..0d2e417 100644
+--- a/src/core/exception_handler_posix.cpp
++++ b/src/core/exception_handler_posix.cpp
+@@ -17,7 +17,7 @@
+ 
+ #include <rex/exception_handler.h>
+ 
+-#if REX_PLATFORM_LINUX || REX_PLATFORM_MAC
++#if REX_PLATFORM_LINUX || REX_PLATFORM_MAC || REX_PLATFORM_PS4
+ 
+ #include <signal.h>
+ 
+@@ -31,12 +31,16 @@
+ 
+ #include <ucontext.h>
+ 
++#include "src/core/ps4_signal_context.h"
++
+ namespace rex::arch {
+ 
+ bool signal_handlers_installed_ = false;
+ struct sigaction original_sigill_handler_;
+ struct sigaction original_sigsegv_handler_;
+-#if REX_PLATFORM_MAC
++// macOS and FreeBSD (the PS4) raise SIGBUS for protection faults on mapped pages.
++#define REX_SIGBUS_IS_PROTECTION_FAULT (REX_PLATFORM_MAC || REX_PLATFORM_PS4)
++#if REX_SIGBUS_IS_PROTECTION_FAULT
+ struct sigaction original_sigbus_handler_;
+ #endif
+ 
+@@ -51,7 +55,12 @@ std::pair<ExceptionHandler::Handler, void*> handlers_[kMaxHandlerCount];
+ 
+ static void ExceptionHandlerCallback(int signal_number, siginfo_t* signal_info,
+                                      void* signal_context) {
+-#if REX_PLATFORM_MAC
++#if REX_PLATFORM_PS4
++  // FreeBSD context from the kernel, Linux layout for the code below; registers are written
++  // back when the bridge goes out of scope at the end of the handler.
++  ps4::Ps4SignalContextBridge ps4_context(signal_context);
++  mcontext_t& mcontext = ps4_context.linux_mcontext;
++#elif REX_PLATFORM_MAC
+   // Darwin's mcontext_t is already a pointer (__darwin_mcontext64*); copy it.
+   mcontext_t mcontext = reinterpret_cast<ucontext_t*>(signal_context)->uc_mcontext;
+ #else
+@@ -171,7 +180,7 @@ static void ExceptionHandlerCallback(int signal_number, siginfo_t* signal_info,
+       // On macOS, SIGBUS (KERN_PROTECTION_FAILURE) is raised for writes to
+       // read-protected pages — the same scenario that raises SIGSEGV on Linux.
+       // Fall through to treat it as an access violation.
+-#if !REX_PLATFORM_MAC
++#if !REX_SIGBUS_IS_PROTECTION_FAULT
+       // On non-Mac POSIX, SIGBUS is a bus error (misaligned access), not a
+       // protection fault — don't handle it here.
+       assert_unhandled_case(signal_number);
+@@ -433,7 +442,7 @@ void ExceptionHandler::Install(Handler fn, void* data) {
+     if (sigaction(SIGSEGV, &signal_handler, &original_sigsegv_handler_) != 0) {
+       assert_always("Failed to install new SIGSEGV handler");
+     }
+-#if REX_PLATFORM_MAC
++#if REX_SIGBUS_IS_PROTECTION_FAULT
+     if (sigaction(SIGBUS, &signal_handler, &original_sigbus_handler_) != 0) {
+       assert_always("Failed to install new SIGBUS handler");
+     }
+@@ -478,7 +487,7 @@ void ExceptionHandler::Uninstall(Handler fn, void* data) {
+       if (sigaction(SIGSEGV, &original_sigsegv_handler_, NULL) != 0) {
+         assert_always("Failed to restore original SIGSEGV handler");
+       }
+-#if REX_PLATFORM_MAC
++#if REX_SIGBUS_IS_PROTECTION_FAULT
+       if (sigaction(SIGBUS, &original_sigbus_handler_, NULL) != 0) {
+         assert_always("Failed to restore original SIGBUS handler");
+       }
+@@ -490,4 +499,4 @@ void ExceptionHandler::Uninstall(Handler fn, void* data) {
+ 
+ }  // namespace rex::arch
+ 
+-#endif  // REX_PLATFORM_LINUX || REX_PLATFORM_MAC
++#endif  // REX_PLATFORM_LINUX || REX_PLATFORM_MAC || REX_PLATFORM_PS4
+diff --git a/src/core/fiber_posix.cpp b/src/core/fiber_posix.cpp
+index 4fe1ca6..c412ce5 100644
+--- a/src/core/fiber_posix.cpp
++++ b/src/core/fiber_posix.cpp
+@@ -17,7 +17,7 @@
+ #endif
+ 
+ #include <rex/platform.h>
+-#if REX_PLATFORM_LINUX || REX_PLATFORM_MAC
++#if REX_PLATFORM_LINUX || REX_PLATFORM_MAC || REX_PLATFORM_PS4
+ 
+ #include <rex/thread/fiber.h>
+ 
+@@ -81,4 +81,4 @@ void Fiber::Destroy() {
+ 
+ }  // namespace rex::thread
+ 
+-#endif  // REX_PLATFORM_LINUX || REX_PLATFORM_MAC
++#endif  // REX_PLATFORM_LINUX || REX_PLATFORM_MAC || REX_PLATFORM_PS4
+diff --git a/src/core/filesystem_posix.cpp b/src/core/filesystem_posix.cpp
+index ef5bdf4..054d4d9 100644
+--- a/src/core/filesystem_posix.cpp
++++ b/src/core/filesystem_posix.cpp
+@@ -37,7 +37,7 @@
+ 
+ // macOS off_t is 64-bit with no *64 large-file variants; Linux keeps the
+ // explicit *64 forms for legacy 32-bit off_t distributions.
+-#if defined(__APPLE__)
++#if defined(__APPLE__) || defined(__ORBIS__)
+ using rex_off64_t = off_t;
+ #define rex_fseeko64 fseeko
+ #define rex_ftello64 ftello
+@@ -91,6 +91,8 @@ std::filesystem::path GetExecutablePath() {
+   std::error_code ec;
+   std::filesystem::path canonical_path = std::filesystem::weakly_canonical(executable_path, ec);
+   return ec ? std::filesystem::path(executable_path) : canonical_path;
++#elif defined(__ORBIS__)
++  return std::filesystem::path("/app0/eboot.bin");
+ #else
+   char buff[FILENAME_MAX] = "";
+   readlink("/proc/self/exe", buff, FILENAME_MAX);
+diff --git a/src/core/mapped_memory_posix.cpp b/src/core/mapped_memory_posix.cpp
+index 8ee8e34..0d5dd40 100644
+--- a/src/core/mapped_memory_posix.cpp
++++ b/src/core/mapped_memory_posix.cpp
+@@ -23,7 +23,7 @@
+ // macOS off_t is 64-bit and provides no *64 large-file variants; the base
+ // names already are the large-file interfaces. Linux still ships legacy 32-bit
+ // off_t on some distributions, so keep the explicit *64 forms there.
+-#if defined(__APPLE__)
++#if defined(__APPLE__) || defined(__ORBIS__)
+ using rex_stat64_t = struct stat;
+ using rex_off64_t = off_t;
+ #define rex_fstat64 fstat
+diff --git a/src/core/memory_posix.cpp b/src/core/memory_posix.cpp
+index b52bf39..b2a8bcf 100644
+--- a/src/core/memory_posix.cpp
++++ b/src/core/memory_posix.cpp
+@@ -37,7 +37,7 @@
+ 
+ // macOS off_t is 64-bit with no *64 large-file variants; Linux keeps the
+ // explicit *64 forms for legacy 32-bit off_t distributions.
+-#if defined(__APPLE__)
++#if defined(__APPLE__) || defined(__ORBIS__)
+ #define rex_mmap64 mmap
+ #define rex_ftruncate64 ftruncate
+ #else
+@@ -45,6 +45,10 @@
+ #define rex_ftruncate64 ftruncate64
+ #endif
+ 
++#if REX_PLATFORM_PS4
++#include <orbis/libkernel.h>
++#endif
++
+ #if REX_PLATFORM_ANDROID
+ #include <string.h>
+ 
+@@ -343,7 +347,7 @@ bool Protect(void* base_address, size_t length, PageAccess access, PageAccess* o
+     *out_old_access = PageAccess::kNoAccess;
+   }
+ 
+-#if REX_PLATFORM_MAC
++#if REX_PLATFORM_MAC || REX_PLATFORM_PS4
+   // mprotect doesn't report the previous protection. Query the Mach region
+   // before changing it so this matches VirtualProtect's out parameter.
+   if (out_old_access) {
+@@ -408,6 +412,23 @@ bool QueryProtect(void* base_address, size_t& length, PageAccess& access_out) {
+     access_out = PageAccess::kNoAccess;
+   }
+   return true;
++#elif REX_PLATFORM_PS4
++  void* start = nullptr;
++  void* end = nullptr;
++  int32_t prot = 0;
++  if (sceKernelQueryMemoryProtection(base_address, &start, &end, &prot) != 0) {
++    access_out = PageAccess::kNoAccess;
++    length = 0;
++    return false;
++  }
++  // PS4 CPU protection bits match POSIX PROT_READ/WRITE/EXEC.
++  const bool r = prot & PROT_READ, w = prot & PROT_WRITE, x = prot & PROT_EXEC;
++  access_out = !r && !w && !x ? PageAccess::kNoAccess
++               : x            ? (w ? PageAccess::kExecuteReadWrite : PageAccess::kExecuteReadOnly)
++               : w            ? PageAccess::kReadWrite
++                              : PageAccess::kReadOnly;
++  length = size_t(reinterpret_cast<uintptr_t>(end) - reinterpret_cast<uintptr_t>(base_address));
++  return true;
+ #elif !REX_PLATFORM_LINUX
+   access_out = PageAccess::kNoAccess;
+   length = 0;
+diff --git a/src/core/platform/console_posix.cpp b/src/core/platform/console_posix.cpp
+index 669842b..cf68964 100644
+--- a/src/core/platform/console_posix.cpp
++++ b/src/core/platform/console_posix.cpp
+@@ -12,7 +12,7 @@
+ #include <rex/platform.h>
+ #include <rex/platform/console.h>
+ 
+-static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only");
++static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC || REX_PLATFORM_PS4, "This file is POSIX-only");
+ 
+ #include <unistd.h>
+ 
+diff --git a/src/core/platform/env_posix.cpp b/src/core/platform/env_posix.cpp
+index fb794b2..a352fc4 100644
+--- a/src/core/platform/env_posix.cpp
++++ b/src/core/platform/env_posix.cpp
+@@ -12,7 +12,7 @@
+ #include <rex/platform.h>
+ #include <rex/platform/env.h>
+ 
+-static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only");
++static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC || REX_PLATFORM_PS4, "This file is POSIX-only");
+ 
+ #include <cstdlib>
+ #include <string>
+diff --git a/src/core/ps4_signal_context.h b/src/core/ps4_signal_context.h
+new file mode 100644
+index 0000000..7c1378b
+--- /dev/null
++++ b/src/core/ps4_signal_context.h
+@@ -0,0 +1,128 @@
++/**
++ * PS4 port: the kernel is FreeBSD-derived and delivers a FreeBSD amd64 ucontext to SA_SIGINFO
++ * handlers, but the OpenOrbis SDK's musl headers declare Linux's ucontext/mcontext. Reading the
++ * Linux struct over the FreeBSD one returns the wrong registers.
++ *
++ * Ps4SignalContextBridge converts the FreeBSD context into a Linux-layout mcontext_t so the shared
++ * POSIX exception handler runs unchanged, and writes the general registers back on scope exit so
++ * changes the handler makes (rip, rflags, a modified register) take effect when the signal returns.
++ * The FPU/XMM save area is the FXSAVE format in both layouts, so fpregs points straight at it.
++ *
++ * Layout: FreeBSD sys/x86/include/ucontext.h (amd64 __mcontext) and sys/sys/_ucontext.h. The
++ * offsets are checked below; whether the PS4 kernel matches is verified on hardware by the
++ * runtime test's fault check (piece 4b).
++ *
++ * SPDX-License-Identifier: BSD-3-Clause
++ */
++#pragma once
++
++#include <rex/platform.h>
++
++#if REX_PLATFORM_PS4
++
++#include <signal.h>
++#include <ucontext.h>
++
++#include <cstddef>
++#include <cstdint>
++
++namespace rex::arch::ps4 {
++
++struct FreeBsdMcontext {
++  int64_t mc_onstack;
++  int64_t mc_rdi, mc_rsi, mc_rdx, mc_rcx, mc_r8, mc_r9, mc_rax, mc_rbx, mc_rbp;
++  int64_t mc_r10, mc_r11, mc_r12, mc_r13, mc_r14, mc_r15;
++  uint32_t mc_trapno;
++  uint16_t mc_fs, mc_gs;
++  int64_t mc_addr;
++  uint32_t mc_flags;
++  uint16_t mc_es, mc_ds;
++  int64_t mc_err;
++  int64_t mc_rip, mc_cs, mc_rflags, mc_rsp, mc_ss;
++  long mc_len, mc_fpformat, mc_ownedfp;
++  alignas(16) long mc_fpstate[64];  // FXSAVE area: XMM0 at byte 160
++  int64_t mc_fsbase, mc_gsbase, mc_xfpustate, mc_xfpustate_len;
++  long mc_spare[4];
++};
++
++struct FreeBsdUcontext {
++  uint32_t uc_sigmask[4];  // FreeBSD sigset_t: 128 bits
++  FreeBsdMcontext uc_mcontext;
++};
++
++static_assert(offsetof(FreeBsdMcontext, mc_rdi) == 8);
++static_assert(offsetof(FreeBsdMcontext, mc_r15) == 120);
++static_assert(offsetof(FreeBsdMcontext, mc_trapno) == 128);
++static_assert(offsetof(FreeBsdMcontext, mc_addr) == 136);
++static_assert(offsetof(FreeBsdMcontext, mc_err) == 152);
++static_assert(offsetof(FreeBsdMcontext, mc_rip) == 160);
++static_assert(offsetof(FreeBsdMcontext, mc_rflags) == 176);
++static_assert(offsetof(FreeBsdMcontext, mc_rsp) == 184);
++static_assert(offsetof(FreeBsdMcontext, mc_fpstate) == 224);
++static_assert(sizeof(FreeBsdMcontext) == 800);
++static_assert(offsetof(FreeBsdUcontext, uc_mcontext) == 16);
++
++class Ps4SignalContextBridge {
++ public:
++  explicit Ps4SignalContextBridge(void* signal_context)
++      : bsd_(reinterpret_cast<FreeBsdUcontext*>(signal_context)->uc_mcontext) {
++    linux_mcontext = {};
++    auto& g = linux_mcontext.gregs;
++    g[REG_RIP] = bsd_.mc_rip;
++    g[REG_EFL] = bsd_.mc_rflags;
++    g[REG_RAX] = bsd_.mc_rax;
++    g[REG_RCX] = bsd_.mc_rcx;
++    g[REG_RDX] = bsd_.mc_rdx;
++    g[REG_RBX] = bsd_.mc_rbx;
++    g[REG_RSP] = bsd_.mc_rsp;
++    g[REG_RBP] = bsd_.mc_rbp;
++    g[REG_RSI] = bsd_.mc_rsi;
++    g[REG_RDI] = bsd_.mc_rdi;
++    g[REG_R8] = bsd_.mc_r8;
++    g[REG_R9] = bsd_.mc_r9;
++    g[REG_R10] = bsd_.mc_r10;
++    g[REG_R11] = bsd_.mc_r11;
++    g[REG_R12] = bsd_.mc_r12;
++    g[REG_R13] = bsd_.mc_r13;
++    g[REG_R14] = bsd_.mc_r14;
++    g[REG_R15] = bsd_.mc_r15;
++    g[REG_ERR] = bsd_.mc_err;
++    g[REG_TRAPNO] = bsd_.mc_trapno;
++    g[REG_CR2] = bsd_.mc_addr;
++    linux_mcontext.fpregs = reinterpret_cast<decltype(linux_mcontext.fpregs)>(bsd_.mc_fpstate);
++  }
++
++  ~Ps4SignalContextBridge() {
++    const auto& g = linux_mcontext.gregs;
++    bsd_.mc_rip = g[REG_RIP];
++    bsd_.mc_rflags = g[REG_EFL];
++    bsd_.mc_rax = g[REG_RAX];
++    bsd_.mc_rcx = g[REG_RCX];
++    bsd_.mc_rdx = g[REG_RDX];
++    bsd_.mc_rbx = g[REG_RBX];
++    bsd_.mc_rsp = g[REG_RSP];
++    bsd_.mc_rbp = g[REG_RBP];
++    bsd_.mc_rsi = g[REG_RSI];
++    bsd_.mc_rdi = g[REG_RDI];
++    bsd_.mc_r8 = g[REG_R8];
++    bsd_.mc_r9 = g[REG_R9];
++    bsd_.mc_r10 = g[REG_R10];
++    bsd_.mc_r11 = g[REG_R11];
++    bsd_.mc_r12 = g[REG_R12];
++    bsd_.mc_r13 = g[REG_R13];
++    bsd_.mc_r14 = g[REG_R14];
++    bsd_.mc_r15 = g[REG_R15];
++  }
++
++  Ps4SignalContextBridge(const Ps4SignalContextBridge&) = delete;
++  Ps4SignalContextBridge& operator=(const Ps4SignalContextBridge&) = delete;
++
++  mcontext_t linux_mcontext;
++
++ private:
++  FreeBsdMcontext& bsd_;
++};
++
++}  // namespace rex::arch::ps4
++
++#endif  // REX_PLATFORM_PS4
+diff --git a/src/core/seh_posix.cpp b/src/core/seh_posix.cpp
+index 5e0a932..e605d56 100644
+--- a/src/core/seh_posix.cpp
++++ b/src/core/seh_posix.cpp
+@@ -9,7 +9,7 @@
+ #include <rex/platform.h>
+ #include <rex/platform/seh.h>
+ 
+-static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only");
++static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC || REX_PLATFORM_PS4, "This file is POSIX-only");
+ 
+ #include <signal.h>
+ #include <cstdlib>  // std::abort()
+diff --git a/src/core/socket_posix.cpp b/src/core/socket_posix.cpp
+index b4b885a..1d5995e 100644
+--- a/src/core/socket_posix.cpp
++++ b/src/core/socket_posix.cpp
+@@ -1,7 +1,7 @@
+ #include <rex/net/socket.h>
+ #include <rex/platform.h>
+ 
+-static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only");
++static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC || REX_PLATFORM_PS4, "This file is POSIX-only");
+ 
+ #include <sys/ioctl.h>
+ #include <unistd.h>
+diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
+index 9ac8d15..2051200 100644
+--- a/src/core/threading_posix.cpp
++++ b/src/core/threading_posix.cpp
+@@ -9,7 +9,16 @@
+ #include <rex/platform.h>
+ #include <rex/thread.h>
+ 
+-static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only");
++static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC || REX_PLATFORM_PS4, "This file is POSIX-only");
++
++// Platforms where a thread's name cannot be read back, so the runtime keeps its own copy.
++#define REX_THREAD_STORES_NAME (REX_PLATFORM_ANDROID || REX_PLATFORM_PS4)
++
++#if REX_PLATFORM_PS4
++#include <orbis/libkernel.h>
++// The SDK declares this only under _GNU_SOURCE; libkernel exports it (FreeBSD's spelling).
++extern "C" int pthread_set_name_np(pthread_t, const char*);
++#endif
+ 
+ #include <signal.h>
+ 
+@@ -115,7 +124,7 @@ enum class SignalType {
+ };
+ 
+ int GetSystemSignal(SignalType num) {
+-#if defined(__APPLE__)
++#if defined(__APPLE__) || REX_PLATFORM_PS4
+   // macOS has no realtime signals (SIGRTMIN..SIGRTMAX); map the runtime's
+   // signals onto the two user-defined signals.
+   switch (num) {
+@@ -135,7 +144,7 @@ int GetSystemSignal(SignalType num) {
+ }
+ 
+ SignalType GetSystemSignalType(int num) {
+-#if defined(__APPLE__)
++#if defined(__APPLE__) || REX_PLATFORM_PS4
+   switch (num) {
+     case SIGUSR1:
+       return SignalType::kThreadSuspend;
+@@ -178,6 +187,8 @@ void EnableAffinityConfiguration() {}
+ uint32_t current_thread_system_id() {
+ #if defined(__APPLE__)
+   return static_cast<uint32_t>(pthread_mach_thread_np(pthread_self()));
++#elif REX_PLATFORM_PS4
++  return static_cast<uint32_t>(scePthreadGetthreadid());
+ #else
+   return static_cast<uint32_t>(syscall(SYS_gettid));
+ #endif
+@@ -642,8 +653,8 @@ class PosixCondition<Thread> : public PosixConditionBase {
+ #else
+     sem_init(&suspend_sem_, 0, 0);
+ #endif
+-#if REX_PLATFORM_ANDROID
+-    android_pre_api_26_name_[0] = '\0';
++#if REX_THREAD_STORES_NAME
++    stored_name_[0] = '\0';
+ #endif
+   }
+   bool Initialize(Thread::CreationParameters params, ThreadStartData* start_data) {
+@@ -688,8 +699,8 @@ class PosixCondition<Thread> : public PosixConditionBase {
+ #else
+     sem_init(&suspend_sem_, 0, 0);
+ #endif
+-#if REX_PLATFORM_ANDROID
+-    android_pre_api_26_name_[0] = '\0';
++#if REX_THREAD_STORES_NAME
++    stored_name_[0] = '\0';
+ #endif
+   }
+ 
+@@ -715,9 +726,12 @@ class PosixCondition<Thread> : public PosixConditionBase {
+           assert_always();
+         }
+       } else {
+-        std::lock_guard<std::mutex> lock(android_pre_api_26_name_mutex_);
+-        rex::string::copy_truncating(result.data(), android_pre_api_26_name_, result.size());
++        std::lock_guard<std::mutex> lock(stored_name_mutex_);
++        rex::string::copy_truncating(result.data(), stored_name_, result.size());
+       }
++#elif REX_PLATFORM_PS4
++      std::lock_guard<std::mutex> lock(stored_name_mutex_);
++      rex::string::copy_truncating(result.data(), stored_name_, result.size());
+ #else
+       if (pthread_getname_np(thread_, result.data(), result.size() - 1) != 0) {
+         assert_always();
+@@ -736,23 +750,26 @@ class PosixCondition<Thread> : public PosixConditionBase {
+       if (pthread_equal(thread_, pthread_self())) {
+         pthread_setname_np(std::string(name).c_str());
+       }
++#elif REX_PLATFORM_PS4
++      pthread_set_name_np(thread_, std::string(name).c_str());
+ #else
+       pthread_setname_np(thread_, std::string(name).c_str());
+ #endif
+-#if REX_PLATFORM_ANDROID
+-      SetAndroidPreApi26Name(name);
++#if REX_THREAD_STORES_NAME
++      SetStoredName(name);
+ #endif
+     }
+   }
+ 
++#if REX_THREAD_STORES_NAME
++  void SetStoredName(const std::string_view name) {
+ #if REX_PLATFORM_ANDROID
+-  void SetAndroidPreApi26Name(const std::string_view name) {
+     if (android_pthread_getname_np_) {
+       return;
+     }
+-    std::lock_guard<std::mutex> lock(android_pre_api_26_name_mutex_);
+-    rex::string::copy_truncating(android_pre_api_26_name_, name,
+-                                 rex::countof(android_pre_api_26_name_));
++#endif
++    std::lock_guard<std::mutex> lock(stored_name_mutex_);
++    rex::string::copy_truncating(stored_name_, name, rex::countof(stored_name_));
+   }
+ #endif
+ 
+@@ -764,8 +781,9 @@ class PosixCondition<Thread> : public PosixConditionBase {
+ 
+   uint64_t affinity_mask() {
+     WaitStarted();
+-#if defined(__APPLE__)
+-    // macOS doesn't expose Linux-style pthread affinity masks; report every
++#if defined(__APPLE__) || REX_PLATFORM_PS4
++    // macOS doesn't expose Linux-style pthread affinity masks (and the PS4 SDK declares
++    // pthread_*affinity_np without implementing them); report every
+     // logical processor as available.
+     auto cpu_count = std::min<uint32_t>(logical_processor_count(), 64);
+     if (cpu_count == 64) {
+@@ -795,8 +813,8 @@ class PosixCondition<Thread> : public PosixConditionBase {
+ 
+   void set_affinity_mask(uint64_t mask) {
+     WaitStarted();
+-#if defined(__APPLE__)
+-    // macOS doesn't expose Linux-style pthread affinity masks; keep this a
++#if defined(__APPLE__) || REX_PLATFORM_PS4
++    // macOS doesn't expose Linux-style pthread affinity masks (nor does the PS4 SDK); keep this a
+     // no-op so higher layers can build and run.
+     (void)mask;
+ #else
+@@ -868,8 +886,8 @@ class PosixCondition<Thread> : public PosixConditionBase {
+       return;
+     }
+ 
+-#if defined(__APPLE__)
+-    // macOS has no sigqueue/pthread_sigqueue; pthread_kill delivers the signal
++#if defined(__APPLE__) || REX_PLATFORM_PS4
++    // macOS (and the PS4) have no pthread_sigqueue; pthread_kill delivers the signal
+     // without the sigval payload.
+     int result = pthread_kill(thread_, GetSystemSignal(SignalType::kThreadUserCallback));
+ #else
+@@ -1043,11 +1061,11 @@ class PosixCondition<Thread> : public PosixConditionBase {
+   mutable std::condition_variable state_signal_;
+   std::deque<std::function<void()>> user_callbacks_;
+   std::atomic<bool> has_pending_user_callbacks_{false};
+-#if REX_PLATFORM_ANDROID
+-  // Name accessible via name() on Android before API 26 which added
+-  // pthread_getname_np.
+-  mutable std::mutex android_pre_api_26_name_mutex_;
+-  char android_pre_api_26_name_[16];
++#if REX_THREAD_STORES_NAME
++  // Name accessible via name() where the platform cannot report it: Android before API 26
++  // (which added pthread_getname_np) and the PS4.
++  mutable std::mutex stored_name_mutex_;
++  char stored_name_[16];
+ #endif
+ };
+ 
+@@ -1511,12 +1529,14 @@ void Thread::Exit(int exit_code) {
+ void set_current_thread_name(const std::string_view name) {
+ #if defined(__APPLE__)
+   pthread_setname_np(std::string(name).c_str());
++#elif REX_PLATFORM_PS4
++  pthread_set_name_np(pthread_self(), std::string(name).c_str());
+ #else
+   pthread_setname_np(pthread_self(), std::string(name).c_str());
+ #endif
+-#if REX_PLATFORM_ANDROID
+-  if (!android_pthread_getname_np_ && current_thread_) {
+-    current_thread_->condition().SetAndroidPreApi26Name(name);
++#if REX_THREAD_STORES_NAME
++  if (current_thread_) {
++    current_thread_->condition().SetStoredName(name);
+   }
+ #endif
+ }
+diff --git a/src/kernel/xam/xam_net.cpp b/src/kernel/xam/xam_net.cpp
+index 58e36a4..531f8f7 100644
+--- a/src/kernel/xam/xam_net.cpp
++++ b/src/kernel/xam/xam_net.cpp
+@@ -37,7 +37,7 @@
+ // NOTE: must be included last as it expects windows.h to already be included.
+ #define _WINSOCK_DEPRECATED_NO_WARNINGS  // inet_addr
+ #include <winsock2.h>                    // NOLINT(build/include_order)
+-#elif REX_PLATFORM_LINUX || REX_PLATFORM_MAC
++#elif REX_PLATFORM_LINUX || REX_PLATFORM_MAC || REX_PLATFORM_PS4
+ #include <arpa/inet.h>
+ #include <netinet/in.h>
+ #include <netinet/ip.h>
+diff --git a/src/kernel/xboxkrnl/xboxkrnl_threading.cpp b/src/kernel/xboxkrnl/xboxkrnl_threading.cpp
+index 57fd161..666808e 100644
+--- a/src/kernel/xboxkrnl/xboxkrnl_threading.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_threading.cpp
+@@ -226,7 +226,7 @@ u32 NtSuspendThread_entry(u32 handle, mapped_u32 suspend_count_ptr) {
+     }
+ 
+     REXKRNL_TRACE("[NtSuspendThread] handle={:08X} thread={}", uint32_t(handle), thread->name());
+-#if REX_PLATFORM_LINUX || REX_PLATFORM_MAC
++#if REX_PLATFORM_LINUX || REX_PLATFORM_MAC || REX_PLATFORM_PS4
+     auto* current_thread = XThread::GetCurrentThread();
+     bool is_self_suspend = current_thread && current_thread == thread.get();
+     if (is_self_suspend) {
+diff --git a/src/system/xthread.cpp b/src/system/xthread.cpp
+index 77bce25..bcf4f72 100644
+--- a/src/system/xthread.cpp
++++ b/src/system/xthread.cpp
+@@ -938,7 +938,7 @@ X_STATUS XThread::Resume(uint32_t* out_suspend_count) {
+     *out_suspend_count = previous_suspend_count;
+   }
+   return thread_->Resume(&unused_host_suspend_count) ? X_STATUS_SUCCESS : X_STATUS_UNSUCCESSFUL;
+-#elif REX_PLATFORM_LINUX || REX_PLATFORM_MAC
++#elif REX_PLATFORM_LINUX || REX_PLATFORM_MAC || REX_PLATFORM_PS4
+   bool should_resume_host = false;
+   {
+     std::lock_guard<std::mutex> lock(suspend_mutex_);
+@@ -986,7 +986,7 @@ X_STATUS XThread::Suspend(uint32_t* out_suspend_count) {
+   return thread_->Suspend(&unused_host_suspend_count) ? X_STATUS_SUCCESS : X_STATUS_UNSUCCESSFUL;
+ }
+ 
+-#if REX_PLATFORM_LINUX || REX_PLATFORM_MAC
++#if REX_PLATFORM_LINUX || REX_PLATFORM_MAC || REX_PLATFORM_PS4
+ uint32_t XThread::SelfSuspend() {
+   auto guest_thread = guest_object<X_KTHREAD>();
+   std::unique_lock<std::mutex> lock(suspend_mutex_);
 diff --git a/thirdparty/CMakeLists.txt b/thirdparty/CMakeLists.txt
 index f102b56..28d1dd7 100644
 --- a/thirdparty/CMakeLists.txt
