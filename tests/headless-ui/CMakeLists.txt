@@ -17,11 +17,11 @@ add_subdirectory("${REXGLUE_DIR}" rexglue-sdk)
 add_executable(headless_ui main.cpp)
 target_link_libraries(headless_ui PRIVATE rex::runtime)
 
-# The sources rexglue_configure_target compiles into every app, built here too: they see the
-# headless define only through rex::runtime, which nothing else in this tree checks.
-add_library(headless_app_sources OBJECT
-  "${REXGLUE_DIR}/src/ui/rex_app.cpp"
-  "${REXGLUE_DIR}/src/ui/windowed_app_main_sdl.cpp")
+# The sources every app compiles itself (rex_app.cpp, the entry point), set up by the same
+# rexglue_configure_target apps call: they see the headless define only through rex::runtime,
+# which nothing else in this tree checks. Linux branch only: sources, defines, settings.
+add_library(headless_app_sources OBJECT)
 # imgui as apps add it themselves (WWE: its thirdparty/imgui include).
 target_link_libraries(headless_app_sources PRIVATE rex::runtime imgui)
+rexglue_configure_target(headless_app_sources)
 add_dependencies(headless_ui headless_app_sources)
