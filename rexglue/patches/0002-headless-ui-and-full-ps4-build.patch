@@ -1,8 +1,8 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 7e3ff1c..6e3f8f6 100644
+index 7e3ff1c..82892f9 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -26,6 +26,16 @@ option(REXGLUE_ENABLE_TRACY                "Enable Tracy profiler integration" O
+@@ -26,6 +26,13 @@ option(REXGLUE_ENABLE_TRACY                "Enable Tracy profiler integration" O
  # runtime is being ported. No graphics backend is needed in this mode.
  option(REXGLUE_CORE_ONLY "Build only rexcore and its dependencies" OFF)
  option(REXGLUE_ENABLE_PERF_COUNTERS        "Enable lightweight perf counter registry and overlay" ON)
@@ -13,13 +13,23 @@ index 7e3ff1c..6e3f8f6 100644
 +if(PS4)
 +    set(REXGLUE_HEADLESS_UI ON CACHE BOOL "" FORCE)
 +endif()
-+if(REXGLUE_HEADLESS_UI)
-+    add_compile_definitions(REX_UI_HEADLESS=1)
-+endif()
  # Propagate profiling defines globally (compiled out in Release)
  if(REXGLUE_ENABLE_TRACY)
      add_compile_definitions($<$<NOT:$<CONFIG:Release>>:REXGLUE_ENABLE_PROFILING>)
-@@ -270,8 +280,10 @@ add_subdirectory(src/audio)
+@@ -262,6 +269,12 @@ add_compile_options(
+ include_directories(${REXGLUE_ROOT}/include)
+ 
+ add_subdirectory(src/core)
++if(REXGLUE_HEADLESS_UI)
++    # Every target in this tree (some don't link rexcore), and through rexcore's PUBLIC
++    # definitions the app that adds this tree (rex_app.cpp and the entry point build there).
++    add_compile_definitions(REX_UI_HEADLESS=1)
++    target_compile_definitions(rexcore PUBLIC REX_UI_HEADLESS=1)
++endif()
+ if(NOT REXGLUE_CORE_ONLY)
+ add_subdirectory(src/filesystem)
+ add_subdirectory(src/ui)
+@@ -270,8 +283,10 @@ add_subdirectory(src/audio)
  add_subdirectory(src/graphics)
  add_subdirectory(src/system)
  add_subdirectory(src/kernel)
@@ -30,7 +40,7 @@ index 7e3ff1c..6e3f8f6 100644
  
  # Add tests subdirectory if tests are enabled
  if(REXGLUE_BUILD_TESTS)
-@@ -300,7 +312,7 @@ message(STATUS "===========================================")
+@@ -300,7 +315,7 @@ message(STATUS "===========================================")
  # SDK install/export rules (skipped when consumed as a subdirectory)
  if(REXGLUE_CORE_ONLY)
      # nothing to install or export yet
@@ -108,6 +118,19 @@ index 0000000..f849e56
 +};
 +
 +}  // namespace rex::ui
+diff --git a/include/rex/ui/vulkan/api.h b/include/rex/ui/vulkan/api.h
+index 246fe22..dfe7f63 100644
+--- a/include/rex/ui/vulkan/api.h
++++ b/include/rex/ui/vulkan/api.h
+@@ -32,7 +32,7 @@
+ #endif
+ #endif
+ 
+-#if REX_PLATFORM_GNU_LINUX
++#if REX_PLATFORM_GNU_LINUX && !REX_UI_HEADLESS  // headless: no window system headers
+ #ifndef VK_USE_PLATFORM_XCB_KHR
+ #define VK_USE_PLATFORM_XCB_KHR
+ #endif
 diff --git a/include/rex/ui/vulkan/functions/instance_ext_headless_surface.inc b/include/rex/ui/vulkan/functions/instance_ext_headless_surface.inc
 new file mode 100644
 index 0000000..89387eb
@@ -537,9 +560,27 @@ index 914b311..f1b6109 100644
  #include <rex/ui/vulkan/functions/instance_khr_surface.inc>
    }
 diff --git a/src/ui/vulkan/vulkan_presenter.cpp b/src/ui/vulkan/vulkan_presenter.cpp
-index 23645ef..9311603 100644
+index 23645ef..f194ab9 100644
 --- a/src/ui/vulkan/vulkan_presenter.cpp
 +++ b/src/ui/vulkan/vulkan_presenter.cpp
+@@ -36,7 +36,7 @@
+ #if REX_PLATFORM_ANDROID
+ #include <rex/ui/surface_android.h>
+ #endif
+-#if REX_PLATFORM_GNU_LINUX
++#if REX_PLATFORM_GNU_LINUX && !REX_UI_HEADLESS
+ #include <rex/ui/surface_gnulinux.h>
+ #endif
+ #if REX_PLATFORM_WIN32
+@@ -428,7 +428,7 @@ Surface::TypeFlags VulkanPresenter::GetSurfaceTypesSupportedByInstance(
+     type_flags |= Surface::kTypeFlag_AndroidNativeWindow;
+   }
+ #endif
+-#if REX_PLATFORM_GNU_LINUX
++#if REX_PLATFORM_GNU_LINUX && !REX_UI_HEADLESS
+   if (instance_extensions.ext_KHR_wayland_surface) {
+     type_flags |= Surface::kTypeFlag_WaylandSurface;
+   }
 @@ -446,6 +446,9 @@ Surface::TypeFlags VulkanPresenter::GetSurfaceTypesSupportedByInstance(
      type_flags |= Surface::kTypeFlag_CAMetalLayer;
    }
@@ -550,6 +591,15 @@ index 23645ef..9311603 100644
    return type_flags;
  }
  
+@@ -809,7 +812,7 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
+             instance, &surface_create_info, nullptr, &paint_context_.vulkan_surface);
+       } break;
+ #endif
+-#if REX_PLATFORM_GNU_LINUX
++#if REX_PLATFORM_GNU_LINUX && !REX_UI_HEADLESS
+       case Surface::kTypeIndex_XcbWindow: {
+         auto& xcb_window_surface = static_cast<const XcbWindowSurface&>(new_surface);
+         VkXcbSurfaceCreateInfoKHR surface_create_info;
 @@ -858,6 +861,14 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
              instance, &surface_create_info, nullptr, &paint_context_.vulkan_surface);
        } break;

@@ -65,9 +65,13 @@ jobs:
           if-no-files-found: ignore
 
   core-libstdcxx:
-    name: rexcore on Linux with libstdc++ (the chrono polyfill must stay off there)
+    name: rexcore on Linux with libstdc++ ${{ matrix.gcc }} (the chrono polyfill must stay off there)
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        gcc: [13, 14]  # 13 has clock_cast without raising __cpp_lib_chrono to 201907
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/clang22
@@ -75,15 +79,18 @@ jobs:
         with:
           ref: ${{ env.REXGLUE_REF }}
           submodules: ${{ env.REXGLUE_SUBMODULES }}
-      - name: Build rexcore against libstdc++
+      - name: Build rexcore against libstdc++ ${{ matrix.gcc }}
         run: |
           set -euo pipefail
-          # libstdc++ has clock_cast; a wrong guard would redefine it and fail to compile here.
-          printf '#include <chrono>\n#if __cpp_lib_chrono < 201907L\n#error libstdc++ too old for this check\n#endif\n' \
-            | clang++ -std=c++23 -stdlib=libstdc++ -x c++ -fsyntax-only -
+          gcc_dir=/usr/lib/gcc/x86_64-linux-gnu/${{ matrix.gcc }}
+          [ -d "$gcc_dir" ] || { echo "!! no GCC ${{ matrix.gcc }} on the runner" >&2; exit 1; }
+          flags="-stdlib=libstdc++ --gcc-install-dir=$gcc_dir -march=btver2"
+          # This libstdc++ has clock_time_conversion; a polyfill that also defines it fails below.
+          printf '#include <chrono>\n#ifdef _LIBCPP_VERSION\n#error not libstdc++\n#endif\nstd::chrono::clock_time_conversion<std::chrono::system_clock, std::chrono::system_clock> c;\n' \
+            | clang++ -std=c++23 $flags -x c++ -fsyntax-only -
           cmake -S .rexglue -B build-std -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
-            -DCMAKE_C_FLAGS="-march=btver2" -DCMAKE_CXX_FLAGS="-stdlib=libstdc++ -march=btver2" \
+            -DCMAKE_C_FLAGS="-march=btver2" -DCMAKE_CXX_FLAGS="$flags" \
             -DREXGLUE_CORE_ONLY=ON -DREXGLUE_ENABLE_TRACY=OFF
           ninja -C build-std rexcore
 
@@ -130,12 +137,14 @@ jobs:
           # The PS4's path on the PC: headless UI, libc++, Jaguar instructions.
           - ui: headless
             headless: "ON"
+            cflags: "-march=btver2"
             cxxflags: "-stdlib=libc++ -march=btver2"
             extra: ""
           # Upstream's own Linux build (SDL, libstdc++), unchanged by our patches.
           - ui: sdl
             headless: "OFF"
-            cxxflags: ""
+            cflags: "-march=x86-64-v2"  # upstream's linux preset
+            cxxflags: "-march=x86-64-v2"
             extra: sdl3
     steps:
       - uses: actions/checkout@v4
@@ -158,7 +167,7 @@ jobs:
           set -euo pipefail
           cmake -S .rexglue -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
-            -DCMAKE_C_FLAGS="${{ matrix.ui == 'headless' && '-march=btver2' || '' }}" \
+            -DCMAKE_C_FLAGS="${{ matrix.cflags }}" \
             -DCMAKE_CXX_FLAGS="${{ matrix.cxxflags }}" \
             -DREXGLUE_HEADLESS_UI=${{ matrix.headless }} -DREXGLUE_ENABLE_TRACY=OFF
           rc=0

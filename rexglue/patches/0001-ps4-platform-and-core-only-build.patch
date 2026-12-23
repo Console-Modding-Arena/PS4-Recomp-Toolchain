@@ -65,18 +65,19 @@ index 9b3cdf5..7e3ff1c 100644
      include(cmake/rexglue_install.cmake)
  else()
 diff --git a/include/rex/chrono/chrono.h b/include/rex/chrono/chrono.h
-index d876846..3377065 100644
+index d876846..cd17f2d 100644
 --- a/include/rex/chrono/chrono.h
 +++ b/include/rex/chrono/chrono.h
-@@ -116,8 +116,9 @@ using XSystemClock = detail::NtSystemClock<detail::Domain::Guest>;
+@@ -116,8 +116,10 @@ using XSystemClock = detail::NtSystemClock<detail::Domain::Guest>;
  
  namespace std::chrono {
  
 -#ifdef __APPLE__
 -// Apple libc++ does not expose clock_time_conversion or clock_cast.
-+#if !defined(__cpp_lib_chrono) || __cpp_lib_chrono < 201907L
++#if defined(_LIBCPP_VERSION) && (!defined(__cpp_lib_chrono) || __cpp_lib_chrono < 201907L)
 +// libc++ (Apple's, and LLVM's as used for the PS4 and Linux/libc++ builds) does not expose
-+// clock_time_conversion or clock_cast; the feature macro says so. libstdc++ and MSVC do.
++// clock_time_conversion or clock_cast; its feature macro says so. libstdc++ and MSVC have them
++// (libstdc++ 13 without raising the macro, which it ties to time zone support).
  template <class, class>
  struct clock_time_conversion {};
  
