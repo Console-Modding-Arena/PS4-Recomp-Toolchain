@@ -1,0 +1,461 @@
+diff --git a/include/rex/filesystem.h b/include/rex/filesystem.h
+index 2b9a384..cf6b330 100644
+--- a/include/rex/filesystem.h
++++ b/include/rex/filesystem.h
+@@ -47,6 +47,11 @@ bool CreateParentFolder(const std::filesystem::path& path);
+ // Creates an empty file at the given path, overwriting if it exists.
+ bool CreateEmptyFile(const std::filesystem::path& path);
+ 
++// Replaces the file at `path` with `data` whole, or not at all: the data goes to a temp file in the
++// same folder, is flushed to disk, then renamed over the target. On failure the old file is
++// untouched, the temp file is removed, and false is returned. The parent folder must exist.
++bool WriteFileAtomic(const std::filesystem::path& path, std::string_view data);
++
+ // Opens the file at the given path with the specified mode.
+ // This behaves like fopen and the returned handle can be used with stdio.
+ FILE* OpenFile(const std::filesystem::path& path, const std::string_view mode);
+diff --git a/src/core/cvar.cpp b/src/core/cvar.cpp
+index 228728d..6bb0075 100644
+--- a/src/core/cvar.cpp
++++ b/src/core/cvar.cpp
+@@ -11,7 +11,6 @@
+ #include <cctype>
+ #include <charconv>
+ #include <filesystem>
+-#include <fstream>
+ #include <mutex>
+ #include <optional>
+ #include <string_view>
+@@ -20,6 +19,7 @@
+ #include <CLI/CLI.hpp>
+ 
+ #include <rex/cvar.h>
++#include <rex/filesystem.h>
+ #include <rex/logging.h>
+ #include <rex/platform/env.h>
+ 
+@@ -697,18 +697,13 @@ void SaveConfig(const std::filesystem::path& config_path) {
+     return;
+   }
+ 
+-  try {
+-    std::ofstream file(config_path);
+-    if (!file) {
+-      REXLOG_ERROR("SaveConfig: failed to open {}", config_path.string());
+-      return;
+-    }
+-    file << "# Auto-generated cvar configuration\n";
+-    file << content;
+-    REXLOG_INFO("Saved config to {}", config_path.string());
+-  } catch (const std::exception& e) {
+-    REXLOG_ERROR("SaveConfig: {}", e.what());
++  if (!rex::filesystem::WriteFileAtomic(config_path,
++                                        "# Auto-generated cvar configuration\n" + content)) {
++    REXLOG_ERROR("SaveConfig: failed to write {}; the previous file is kept",
++                 config_path.string());
++    return;
+   }
++  REXLOG_INFO("Saved config to {}", config_path.string());
+ }
+ 
+ namespace testing {
+diff --git a/src/core/filesystem.cpp b/src/core/filesystem.cpp
+index 42b0468..ad9d59d 100644
+--- a/src/core/filesystem.cpp
++++ b/src/core/filesystem.cpp
+@@ -10,8 +10,18 @@
+  */
+ 
+ #include <algorithm>
++#include <atomic>
++#include <cstdio>
++#include <string>
+ 
+ #include <rex/filesystem.h>
++#include <rex/platform.h>
++
++#if REX_PLATFORM_WINDOWS
++#include <io.h>
++#else
++#include <unistd.h>
++#endif
+ 
+ namespace rex {
+ namespace filesystem {
+@@ -26,5 +36,35 @@ bool CreateParentFolder(const std::filesystem::path& path) {
+   return true;
+ }
+ 
++bool WriteFileAtomic(const std::filesystem::path& path, std::string_view data) {
++  // Unique per call, so two writers of one file never share a temp file.
++  static std::atomic<uint32_t> counter{0};
++  std::filesystem::path temp = path;
++  temp += ".tmp" + std::to_string(counter.fetch_add(1));
++
++  FILE* file = OpenFile(temp, "wb");
++  if (!file) {
++    return false;
++  }
++  bool ok = fwrite(data.data(), 1, data.size(), file) == data.size() && fflush(file) == 0;
++#if REX_PLATFORM_WINDOWS
++  ok = ok && _commit(_fileno(file)) == 0;
++#else
++  ok = ok && fsync(fileno(file)) == 0;
++#endif
++  ok = (fclose(file) == 0) && ok;
++
++  std::error_code ec;
++  if (ok) {
++    // rename replaces the target in one step on POSIX and on Windows.
++    std::filesystem::rename(temp, path, ec);
++    ok = !ec;
++  }
++  if (!ok) {
++    std::filesystem::remove(temp, ec);
++  }
++  return ok;
++}
++
+ }  // namespace filesystem
+ }  // namespace rex
+diff --git a/src/core/filesystem_posix.cpp b/src/core/filesystem_posix.cpp
+index 054d4d9..842acda 100644
+--- a/src/core/filesystem_posix.cpp
++++ b/src/core/filesystem_posix.cpp
+@@ -106,6 +106,11 @@ std::filesystem::path GetExecutableFolder() {
+ }
+ 
+ std::filesystem::path GetUserFolder() {
++#if defined(__ORBIS__)
++  // The console's own writable storage. There is no HOME and no passwd entry, and /app0 (the
++  // package) is read-only. Case-sensitive.
++  return std::filesystem::path("/data");
++#endif
+   // get preferred data home
+   if (auto xdg = rex::platform::env::get("XDG_DATA_HOME")) {
+     return std::filesystem::path(*xdg);
+diff --git a/src/system/CMakeLists.txt b/src/system/CMakeLists.txt
+index d5df09c..7677284 100644
+--- a/src/system/CMakeLists.txt
++++ b/src/system/CMakeLists.txt
+@@ -96,6 +96,11 @@ else()
+     # rexcore's PUBLIC define stops at rexruntime's PRIVATE link; the app compiles UI headers too.
+     target_compile_definitions(rexruntime PUBLIC REX_UI_HEADLESS=1)
+ endif()
++if(PS4)
++    # The porting kit's content search, which rex_app.cpp uses: built from the pinned kit, not copied.
++    target_sources(rexruntime PRIVATE ${ORBIS_KIT_DIR}/services/data/orbis_data.cpp)
++    target_include_directories(rexruntime PUBLIC ${ORBIS_KIT_DIR}/services/data)
++endif()
+ 
+ if(REXGLUE_ENABLE_TRACY)
+     # TARGET_NAME is what tells install(EXPORT) this text is a target to
+diff --git a/src/system/achievement_manager.cpp b/src/system/achievement_manager.cpp
+index f4e0efd..7204358 100644
+--- a/src/system/achievement_manager.cpp
++++ b/src/system/achievement_manager.cpp
+@@ -13,11 +13,11 @@
+ 
+ #include <algorithm>
+ #include <chrono>
+-#include <fstream>
+ #include <string>
+ #include <utility>
+ 
+ #include <fmt/format.h>
++#include <rex/filesystem.h>
+ #include <rex/logging.h>
+ #include <toml++/toml.hpp>
+ 
+@@ -295,22 +295,9 @@ void AchievementManager::SaveUnlockState() const {
+     content += fmt::format("[unlocked.{}]\nfiletime = {}\n\n", id, filetime);
+   }
+ 
+-  std::filesystem::path temporary_path = save_path;
+-  temporary_path += ".tmp";
+-  {
+-    std::ofstream file(temporary_path, std::ios::binary);
+-    if (!file) {
+-      REXSYS_WARN("Achievement save: cannot write {}", temporary_path.string());
+-      return;
+-    }
+-    file << content;
+-  }
+-
+-  std::filesystem::remove(save_path, ec);
+-  ec.clear();
+-  std::filesystem::rename(temporary_path, save_path, ec);
+-  if (ec) {
+-    REXSYS_WARN("Achievement save: rename failed: {}", ec.message());
++  if (!rex::filesystem::WriteFileAtomic(save_path, content)) {
++    REXSYS_WARN("Achievement save: cannot write {}; the previous file is kept",
++                save_path.string());
+   }
+ }
+ 
+diff --git a/src/system/xam/content_manager.cpp b/src/system/xam/content_manager.cpp
+index bd6c797..470b0d0 100644
+--- a/src/system/xam/content_manager.cpp
++++ b/src/system/xam/content_manager.cpp
+@@ -208,17 +208,13 @@ X_RESULT ContentManager::WriteContentHeaderFile(uint64_t xuid, XCONTENT_AGGREGAT
+     }
+   }
+ 
+-  rex::filesystem::CreateEmptyFile(header_path);
+-
+-  auto file = rex::filesystem::OpenFile(header_path, "wb");
+-  if (!file) {
+-    return X_ERROR_FILE_NOT_FOUND;
+-  }
+-  fwrite(&data, 1, sizeof(XCONTENT_AGGREGATE_DATA), file);
++  std::string header(reinterpret_cast<const char*>(&data), sizeof(XCONTENT_AGGREGATE_DATA));
+   if (license_mask != 0) {
+-    fwrite(&license_mask, 1, sizeof(license_mask), file);
++    header.append(reinterpret_cast<const char*>(&license_mask), sizeof(license_mask));
++  }
++  if (!rex::filesystem::WriteFileAtomic(header_path, header)) {
++    return X_ERROR_FILE_NOT_FOUND;
+   }
+-  fclose(file);
+   return X_ERROR_SUCCESS;
+ }
+ 
+@@ -355,9 +351,11 @@ X_RESULT ContentManager::SetContentThumbnail(uint64_t xuid, const XCONTENT_AGGRE
+   std::filesystem::create_directories(package_path);
+   if (std::filesystem::exists(package_path)) {
+     auto thumb_path = package_path / kThumbnailFileName;
+-    auto file = rex::filesystem::OpenFile(thumb_path, "wb");
+-    fwrite(buffer.data(), 1, buffer.size(), file);
+-    fclose(file);
++    if (!rex::filesystem::WriteFileAtomic(
++            thumb_path,
++            std::string_view(reinterpret_cast<const char*>(buffer.data()), buffer.size()))) {
++      return X_ERROR_FILE_NOT_FOUND;
++    }
+     return X_ERROR_SUCCESS;
+   } else {
+     return X_ERROR_FILE_NOT_FOUND;
+diff --git a/src/system/xam/user_profile.cpp b/src/system/xam/user_profile.cpp
+index a77f5e6..3ec93ae 100644
+--- a/src/system/xam/user_profile.cpp
++++ b/src/system/xam/user_profile.cpp
+@@ -13,6 +13,7 @@
+ 
+ #include <fmt/format.h>
+ 
++#include <rex/filesystem.h>
+ #include <rex/logging.h>
+ #include <rex/system/kernel_state.h>
+ #include <rex/system/xam/user_profile.h>
+@@ -162,9 +163,11 @@ void UserProfile::SaveSetting(UserProfile::Setting* setting) {
+     std::filesystem::create_directories(content_dir);
+     auto setting_id = fmt::format("{:08X}", setting->setting_id);
+     auto file_path = content_dir / setting_id;
+-    auto file = rex::filesystem::OpenFile(file_path, "wb");
+-    fwrite(serialized_setting.data(), 1, serialized_setting.size(), file);
+-    fclose(file);
++    if (!rex::filesystem::WriteFileAtomic(
++            file_path, std::string_view(reinterpret_cast<const char*>(serialized_setting.data()),
++                                        serialized_setting.size()))) {
++      REXSYS_WARN("Profile setting {}: cannot write {}", setting_id, file_path.string());
++    }
+   } else {
+     // Unsupported for now.  Other settings aren't per-game and need to be
+     // stored some other way.
+diff --git a/src/ui/rex_app.cpp b/src/ui/rex_app.cpp
+index 41258f4..2aade60 100644
+--- a/src/ui/rex_app.cpp
++++ b/src/ui/rex_app.cpp
+@@ -47,6 +47,7 @@
+ #include <string_view>
+ 
+ #if REX_PLATFORM_PS4
++#include <orbis_data.h>
+ #include <rex/audio/ps4/ps4_audio_system.h>
+ #elif REX_UI_HEADLESS
+ #include <rex/audio/nop/nop_audio_system.h>
+@@ -110,6 +111,15 @@ bool ReXApp::OnInitialize() {
+ 
+ bool ReXApp::SetupEnvironment() {
+   auto exe_dir = rex::filesystem::GetExecutableFolder();
++#if REX_PLATFORM_PS4
++  // A .pkg launch has no command line and /app0 is read-only. The config file under the writable
++  // user folder is the only way to set anything, so it is read before the paths below use it.
++  const auto ps4_home = rex::filesystem::GetUserFolder() / GetName();
++  const auto ps4_config = ps4_home / (std::string(GetName()) + ".toml");
++  std::error_code ps4_ec;
++  std::filesystem::create_directories(ps4_home, ps4_ec);
++  rex::cvar::LoadConfig(ps4_config);
++#endif
+ 
+   std::filesystem::path game_dir;
+   std::string game_data_cvar = REXCVAR_GET(game_data_root);
+@@ -148,8 +158,12 @@ bool ReXApp::SetupEnvironment() {
+     metadata_dir = metadata_root_cvar;
+   }
+ 
++#if REX_PLATFORM_PS4
++  PathConfig path_config{game_dir, user_dir, update_dir, cache_dir, metadata_dir, ps4_config};
++#else
+   PathConfig path_config{game_dir,  user_dir,     update_dir,
+                          cache_dir, metadata_dir, exe_dir / (std::string(GetName()) + ".toml")};
++#endif
+   OnConfigurePaths(path_config);
+   game_data_root_ = path_config.game_data_root;
+   user_data_root_ = path_config.user_data_root;
+@@ -174,7 +188,11 @@ bool ReXApp::SetupEnvironment() {
+                                         log_level_str, category_levels);
+   if (log_file_cvar.empty()) {
+     log_config.app_name = std::string(GetName());
++#if REX_PLATFORM_PS4
++    log_config.log_dir = (user_data_root_ / "logs").string();  // /app0 is read-only
++#else
+     log_config.log_dir = (exe_dir / "logs").string();
++#endif
+   }
+ 
+   rex::InitLogging(log_config);
+@@ -183,6 +201,27 @@ bool ReXApp::SetupEnvironment() {
+   log_sink_ = std::make_shared<rex::LogCaptureSink>();
+   rex::AddSink(log_sink_);
+ 
++#if REX_PLATFORM_PS4
++  {
++    // The game files are never packaged: the owner copies them to the console and this finds
++    // them, or names every folder it looked in. A configured game_data_root is checked, and
++    // refused by name if wrong, never swapped for another copy.
++    orbis::DataSearch search;
++    search.names = {std::string(GetName()) + "/game", std::string(GetName()), ""};
++    search.markers = {{"default.xex", "Default.xex", "DEFAULT.XEX"}};
++    const auto root = orbis::find_data_root(search, game_data_root_.string());
++    if (root.found) {
++      game_data_root_ = resolved_defaults_.game_data_root = root.path;
++      REXLOG_INFO("Game files: {} ({})", root.path, root.why);
++      orbis::probe_dirent(root.path);
++    } else {
++      REXLOG_ERROR("Game files not found: {}. Copy the disc's files (with Default.xex) to {}, "
++                   "or set game_data_root in {}",
++                   root.why, (user_data_root_ / "game").string(), config_path_.string());
++    }
++  }
++#endif
++
+   OnPostInitLogging();
+ 
+   if (std::filesystem::exists(config_path_))
+diff --git a/tests/unit/core/filesystem_test.cpp b/tests/unit/core/filesystem_test.cpp
+index c19bab2..512e92a 100644
+--- a/tests/unit/core/filesystem_test.cpp
++++ b/tests/unit/core/filesystem_test.cpp
+@@ -7,7 +7,10 @@
+ #include <array>
+ #include <cstdint>
+ #include <filesystem>
++#include <iterator>
++#include <string>
+ #include <string_view>
++#include <thread>
+ 
+ #include <catch2/catch_test_macros.hpp>
+ 
+@@ -125,3 +128,100 @@ TEST_CASE("OpenExisting failed read reports zero bytes", "[filesystem]") {
+   CHECK_FALSE(handle->Read(0, buffer.data(), buffer.size(), &bytes_read));
+   CHECK(bytes_read == 0);
+ }
++
++namespace {
++
++std::string ReadAll(const std::filesystem::path& path) {
++  std::string s;
++  FILE* f = rex::filesystem::OpenFile(path, "rb");
++  if (!f) return "<missing>";
++  char buf[256];
++  size_t n;
++  while ((n = fread(buf, 1, sizeof(buf), f)) > 0) s.append(buf, n);
++  fclose(f);
++  return s;
++}
++
++// A fresh empty folder, removed with everything in it.
++class ScopedTempDir {
++ public:
++  ScopedTempDir() {
++    path_ = std::filesystem::temp_directory_path() /
++            ("rexglue_atomic_test_" + std::to_string(counter_++));
++    std::filesystem::remove_all(path_);
++    std::filesystem::create_directories(path_);
++  }
++  ~ScopedTempDir() {
++    std::error_code ec;
++    std::filesystem::remove_all(path_, ec);
++  }
++  const std::filesystem::path& path() const { return path_; }
++  size_t entries() const {
++    return size_t(std::distance(std::filesystem::directory_iterator(path_),
++                                std::filesystem::directory_iterator()));
++  }
++
++ private:
++  std::filesystem::path path_;
++  static inline int counter_ = 0;
++};
++
++}  // namespace
++
++TEST_CASE("WriteFileAtomic creates a file and leaves no temp behind", "[filesystem]") {
++  ScopedTempDir dir;
++  const auto p = dir.path() / "save.bin";
++  REQUIRE(rex::filesystem::WriteFileAtomic(p, "first"));
++  CHECK(ReadAll(p) == "first");
++  CHECK(dir.entries() == 1);
++}
++
++TEST_CASE("WriteFileAtomic replaces an existing file whole", "[filesystem]") {
++  ScopedTempDir dir;
++  const auto p = dir.path() / "save.bin";
++  REQUIRE(rex::filesystem::WriteFileAtomic(p, "a much longer first version"));
++  REQUIRE(rex::filesystem::WriteFileAtomic(p, "short"));
++  CHECK(ReadAll(p) == "short");
++  CHECK(dir.entries() == 1);
++}
++
++TEST_CASE("WriteFileAtomic writes empty and binary data", "[filesystem]") {
++  ScopedTempDir dir;
++  const auto p = dir.path() / "save.bin";
++  REQUIRE(rex::filesystem::WriteFileAtomic(p, std::string_view()));
++  CHECK(ReadAll(p).empty());
++  const std::string binary("\0\x01\xff\0z", 5);
++  REQUIRE(rex::filesystem::WriteFileAtomic(p, binary));
++  CHECK(ReadAll(p) == binary);
++}
++
++TEST_CASE("WriteFileAtomic failure keeps the old file and cleans up", "[filesystem]") {
++  ScopedTempDir dir;
++  // Target is a directory: the rename must fail, after the temp file was written.
++  const auto target = dir.path() / "is_a_dir";
++  std::filesystem::create_directories(target / "child");
++  CHECK_FALSE(rex::filesystem::WriteFileAtomic(target, "data"));
++  CHECK(std::filesystem::is_directory(target / "child"));
++  CHECK(dir.entries() == 1);  // no temp file left beside it
++
++  // Parent folder missing: nothing can be written, nothing is created.
++  CHECK_FALSE(rex::filesystem::WriteFileAtomic(dir.path() / "missing" / "save.bin", "data"));
++  CHECK_FALSE(std::filesystem::exists(dir.path() / "missing"));
++}
++
++TEST_CASE("WriteFileAtomic from two threads leaves one whole version", "[filesystem]") {
++  ScopedTempDir dir;
++  const auto p = dir.path() / "save.bin";
++  const std::string a(4096, 'a'), b(4096, 'b');
++  std::thread ta([&] {
++    for (int i = 0; i < 50; ++i) CHECK(rex::filesystem::WriteFileAtomic(p, a));
++  });
++  std::thread tb([&] {
++    for (int i = 0; i < 50; ++i) CHECK(rex::filesystem::WriteFileAtomic(p, b));
++  });
++  ta.join();
++  tb.join();
++  const std::string got = ReadAll(p);
++  CHECK((got == a || got == b));
++  CHECK(dir.entries() == 1);
++}

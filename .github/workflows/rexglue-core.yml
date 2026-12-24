@@ -113,10 +113,12 @@ jobs:
       - name: Build (all errors in one pass)
         run: |
           set -uo pipefail
-          cmake -S .rexglue -B build-full -G Ninja -DCMAKE_BUILD_TYPE=Release \
+          # Through tests/headless-ui: all of ReXGlue plus the sources every app compiles itself
+          # (rex_app.cpp and its PS4 paths), which ReXGlue's own tree never builds.
+          cmake -S tests/headless-ui -B build-full -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_TOOLCHAIN_FILE="$GITHUB_WORKSPACE/toolchain/ps4-cxx23.cmake" \
             -DORBIS_KIT_DIR="$ORBIS_KIT_DIR" -DPS4_LIBCXX="$PS4_LIBCXX" \
-            -DREXGLUE_ENABLE_TRACY=OFF > "$RUNNER_TEMP/configure.log" 2>&1 \
+            -DREXGLUE_DIR="$GITHUB_WORKSPACE/.rexglue" -DREXGLUE_ENABLE_TRACY=OFF > "$RUNNER_TEMP/configure.log" 2>&1 \
             || { tail -40 "$RUNNER_TEMP/configure.log"; exit 1; }
           grep -q 'Platform: ps4-amd64' "$RUNNER_TEMP/configure.log" || { echo "!! not a PS4 configure" >&2; exit 1; }
           rc=0
