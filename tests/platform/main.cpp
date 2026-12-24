@@ -8,7 +8,8 @@
 //   semaphores     unnamed sem_t posted from a signal handler (ReXGlue's thread suspend)
 //   faults         a write to a protected page: handler reads rip, the fault address and rdi from
 //                  the signal context, redirects rip and sets rax, and execution resumes there
-//   fibers         getcontext/makecontext/swapcontext with the FreeBSD layout on FreeBSD and PS4
+//   fibers         getcontext/makecontext/swapcontext with the FreeBSD layout on FreeBSD and PS4,
+//                  and StartContext, the makecontext the PS4 fiber backend writes out
 //   thread_local   destructors run when a thread exits
 //
 // Risky checks run last, each announced first, so a crash shows where it happened.
@@ -207,6 +208,28 @@ void fiber_entry() {
   swapcontext(sys(&g_fiber_ctx), sys(&g_main_ctx));
 }
 
+#if !PLATFORM_LINUX_CONTEXT
+// bsd::StartContext, the makecontext the PS4 fiber backend uses (libkernel exports none).
+Ctx g_returned_ctx;
+std::atomic<int> g_start_steps{0};
+std::atomic<uintptr_t> g_start_local{0};
+std::atomic<bool> g_start_aligned{false}, g_start_returned{false};
+void start_entry() {
+  alignas(16) volatile unsigned char probe[16] = {};  // the compiler trusts rsp to be aligned
+  probe[0] = 1;
+  g_start_local = reinterpret_cast<uintptr_t>(&probe[0]);
+  g_start_aligned = reinterpret_cast<uintptr_t>(&probe[0]) % 16 == 0;
+  g_start_steps = 1;
+  swapcontext(sys(&g_fiber_ctx), sys(&g_main_ctx));
+  g_start_steps = 2;
+}  // returns: into start_returned
+__attribute__((force_align_arg_pointer)) void start_returned() {
+  g_start_returned = true;
+  swapcontext(sys(&g_returned_ctx), sys(&g_main_ctx));
+  __builtin_trap();  // never resumed
+}
+#endif
+
 }  // namespace
 
 int main() {
@@ -287,6 +310,27 @@ int main() {
     return Result{first == 1 && second == 2 && on_stack,
                   std::format("steps {} then {}, fiber ran on {} stack", first, second, on_stack ? "its own" : "the WRONG")};
   });
+
+#if !PLATFORM_LINUX_CONTEXT
+  check("fiber: StartContext (no makecontext) runs, aligns, switches and returns", [] {
+    constexpr size_t kStack = 256 * 1024;
+    std::vector<unsigned char> stack(kStack + 8);  // +8: an unaligned end, which StartContext rounds
+    std::memset(&g_fiber_ctx, 0, sizeof g_fiber_ctx);
+    if (getcontext(sys(&g_fiber_ctx)) != 0) return Result{false, std::format("getcontext errno {}", errno)};
+    bsd::StartContext(&g_fiber_ctx, stack.data() + 3, kStack, start_entry, start_returned);
+    g_start_steps = 0;
+    swapcontext(sys(&g_main_ctx), sys(&g_fiber_ctx));
+    int first = g_start_steps;
+    swapcontext(sys(&g_main_ctx), sys(&g_fiber_ctx));  // runs to the end, returns, comes back
+    int second = g_start_steps;
+    const auto lo = reinterpret_cast<uintptr_t>(stack.data()), local = uintptr_t(g_start_local);
+    bool on_stack = local >= lo && local < lo + kStack + 8;
+    bool ok = first == 1 && second == 2 && on_stack && g_start_aligned && g_start_returned;
+    return Result{ok, std::format("steps {} then {}, {} stack, local {}aligned, return {}reached", first,
+                                  second, on_stack ? "own" : "WRONG", g_start_aligned ? "" : "MIS",
+                                  g_start_returned ? "" : "NOT ")};
+  });
+#endif
 
   return harness::finish("platform test");
 }

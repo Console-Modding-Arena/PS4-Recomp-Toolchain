@@ -1,0 +1,229 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 6ca1049..2c0fbde 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -286,6 +286,19 @@ add_subdirectory(src/kernel)
+ if(NOT PS4)  # the recompiler runs on the build machine, never on the console
+ add_subdirectory(src/codegen)
+ add_subdirectory(src/rexglue)
++else()
++# An app's codegen rule names rex::rexglue. On the PS4 that is a build of the tool for the build
++# machine, made by a host configure of the same SDK.
++set(REXGLUE_HOST_REXGLUE "" CACHE FILEPATH "rexglue codegen tool built for the build machine")
++if(REXGLUE_HOST_REXGLUE)
++    if(NOT EXISTS "${REXGLUE_HOST_REXGLUE}")
++        message(FATAL_ERROR "REXGLUE_HOST_REXGLUE does not exist: ${REXGLUE_HOST_REXGLUE}")
++    endif()
++    add_executable(rex::rexglue IMPORTED GLOBAL)
++    set_target_properties(rex::rexglue PROPERTIES IMPORTED_LOCATION "${REXGLUE_HOST_REXGLUE}")
++else()
++    message(STATUS "No rex::rexglue: an app with a codegen rule needs -DREXGLUE_HOST_REXGLUE=<host rexglue>")
++endif()
+ endif()
+ 
+ # Add tests subdirectory if tests are enabled
+diff --git a/cmake/rexglue_helpers.cmake b/cmake/rexglue_helpers.cmake
+index 41e6dce..e2de979 100644
+--- a/cmake/rexglue_helpers.cmake
++++ b/cmake/rexglue_helpers.cmake
+@@ -157,12 +157,18 @@ function(rexglue_configure_target target_name)
+                 "rexglue_configure_target: unknown GPU plugin '${_plugin}' "
+                 "(no target rexgpu-${_plugin} or rex::gpu-${_plugin})")
+         endif()
+-        add_custom_command(TARGET ${target_name} POST_BUILD
+-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+-                $<TARGET_FILE:${_plugin_target}>
+-                $<TARGET_FILE_DIR:${target_name}>
+-            VERBATIM
+-        )
++        if(PS4)
++            # No dynamic loading on the PS4: the plugin is linked in, and the loader calls its
++            # exports directly (gpu_plugin_loader.cpp).
++            target_link_libraries(${target_name} PRIVATE ${_plugin_target})
++        else()
++            add_custom_command(TARGET ${target_name} POST_BUILD
++                COMMAND ${CMAKE_COMMAND} -E copy_if_different
++                    $<TARGET_FILE:${_plugin_target}>
++                    $<TARGET_FILE_DIR:${target_name}>
++                VERBATIM
++            )
++        endif()
+         unset(_plugin_target)
+     endforeach()
+ 
+diff --git a/include/rex/platform/freebsd_ucontext.h b/include/rex/platform/freebsd_ucontext.h
+index 29e81fa..7e23ed9 100644
+--- a/include/rex/platform/freebsd_ucontext.h
++++ b/include/rex/platform/freebsd_ucontext.h
+@@ -65,4 +65,21 @@ static_assert(offsetof(Ucontext, uc_stack) == 824);
+ static_assert(offsetof(Ucontext, uc_flags) == 848);
+ static_assert(sizeof(Ucontext) == 880);
+ 
++// makecontext(uc, fn, 0) for a context getcontext filled, written out: on the PS4 only Sony's libc
++// exports makecontext (libkernel has getcontext, setcontext and swapcontext), and linking that libc
++// would pull its memcpy/malloc in over the SDK's. fn starts at the top of [stack, stack + size)
++// with the stack as a call leaves it (rsp + 8 a multiple of 16). If fn returns, it returns into
++// on_return one slot off that alignment, so on_return must be declared
++// __attribute__((force_align_arg_pointer)), and must not return.
++inline void StartContext(Ucontext* uc, void* stack, size_t size, void (*fn)(), void (*on_return)()) {
++  const uintptr_t top = (reinterpret_cast<uintptr_t>(stack) + size) & ~uintptr_t(15);
++  auto* return_slot = reinterpret_cast<uintptr_t*>(top) - 1;  // what a call would push
++  *return_slot = reinterpret_cast<uintptr_t>(on_return);
++  uc->uc_mcontext.mc_rsp = static_cast<int64_t>(reinterpret_cast<uintptr_t>(return_slot));
++  uc->uc_mcontext.mc_rip = static_cast<int64_t>(reinterpret_cast<uintptr_t>(fn));
++  uc->uc_stack.ss_sp = stack;
++  uc->uc_stack.ss_size = size;
++  uc->uc_link = nullptr;
++}
++
+ }  // namespace rex::arch::freebsd
+diff --git a/src/core/fiber_posix.cpp b/src/core/fiber_posix.cpp
+index fb1e2e3..dd695e4 100644
+--- a/src/core/fiber_posix.cpp
++++ b/src/core/fiber_posix.cpp
+@@ -22,6 +22,8 @@
+ #include <rex/thread/fiber.h>
+ 
+ #include <cassert>
++#include <cstdio>
++#include <cstdlib>
+ 
+ namespace rex::thread {
+ 
+@@ -34,6 +36,15 @@ template <typename C>
+ ucontext_t* sys(C* context) {
+   return reinterpret_cast<ucontext_t*>(context);
+ }
++
++#if REX_PLATFORM_PS4
++// A fiber's entry returned: there is no context to go back to (uc_link is null, as on Linux, where
++// the thread would exit). Entered by a return, hence the realignment (see StartContext).
++[[noreturn]] __attribute__((force_align_arg_pointer)) void FiberEntryReturned() {
++  std::fputs("rex::thread::Fiber: a fiber entry returned\n", stderr);
++  std::abort();
++}
++#endif
+ }  // namespace
+ 
+ Fiber* Fiber::ConvertCurrentThread() {
+@@ -57,11 +68,16 @@ Fiber* Fiber::Create(size_t stack_size, void (*entry)(void*), void* arg) {
+     delete f;
+     return nullptr;
+   }
++#if REX_PLATFORM_PS4
++  rex::arch::freebsd::StartContext(&f->context_, f->stack_.data(), f->stack_.size(),
++                                   &Fiber::Trampoline, &FiberEntryReturned);
++#else
+   f->context_.uc_stack.ss_sp = f->stack_.data();
+   f->context_.uc_stack.ss_size = f->stack_.size();
+   f->context_.uc_link = nullptr;
+   // Trampoline reads entry_/arg_ from tls_current_ — no pointer splitting needed.
+   makecontext(sys(&f->context_), &Fiber::Trampoline, 0);
++#endif
+   return f;
+ }
+ 
+diff --git a/src/system/CMakeLists.txt b/src/system/CMakeLists.txt
+index 7677284..c2ee622 100644
+--- a/src/system/CMakeLists.txt
++++ b/src/system/CMakeLists.txt
+@@ -100,6 +100,16 @@ if(PS4)
+     # The porting kit's content search, which rex_app.cpp uses: built from the pinned kit, not copied.
+     target_sources(rexruntime PRIVATE ${ORBIS_KIT_DIR}/services/data/orbis_data.cpp)
+     target_include_directories(rexruntime PUBLIC ${ORBIS_KIT_DIR}/services/data)
++    # The Vulkan driver vulkan_instance.cpp calls (RADV, linked in: there is no loader), with the
++    # libraries it needs (GnmDriver, VideoOut, zlib): the kit's target, which knows them. Needs
++    # ORBIS_MESA_BUILD and ORBIS_MESA_SRC. LINK_ONLY: not its Vulkan headers, which are newer than
++    # ReXGlue's; ReXGlue fetches every entry point by name through vk_icdGetInstanceProcAddr, and
++    # Vulkan keeps existing structs fixed across header versions.
++    if(NOT TARGET ps4-vkloader)
++        add_subdirectory(${ORBIS_KIT_DIR}/vkloader ${CMAKE_BINARY_DIR}/ps4-vkloader)
++    endif()
++    # SceNet: the SDK libc's resolver (getaddrinfo) asks libSceNet for the DNS servers.
++    target_link_libraries(rexruntime PUBLIC $<LINK_ONLY:ps4-vkloader> SceNet)
+ endif()
+ 
+ if(REXGLUE_ENABLE_TRACY)
+diff --git a/src/system/gpu_plugin_loader.cpp b/src/system/gpu_plugin_loader.cpp
+index 754fa13..4f3c14c 100644
+--- a/src/system/gpu_plugin_loader.cpp
++++ b/src/system/gpu_plugin_loader.cpp
+@@ -24,6 +24,7 @@
+ 
+ namespace rex::system {
+ 
++#if !REX_PLATFORM_PS4
+ namespace {
+ 
+ // Plugin binaries follow the SDK's per-config postfix convention; this TU is
+@@ -53,20 +54,38 @@ std::vector<platform::DynamicLibrary>& LoadedPlugins() {
+ }
+ 
+ }  // namespace
++#endif
++
++#if REX_PLATFORM_PS4
++}  // namespace rex::system
++// No dynamic loading on the PS4: rexglue_configure_target links the plugin into the executable,
++// and these are its two exports.
++extern "C" uint32_t rex_gpu_abi_version(void);
++extern "C" rex::system::IGraphicsSystem* rex_gpu_create(uint32_t abi_version,
++                                                         const rex::system::GpuCreateInfo* info);
++namespace rex::system {
++#endif
+ 
+ std::unique_ptr<IGraphicsSystem> LoadGpuPlugin(std::string_view name, std::string_view backend) {
++#if REX_PLATFORM_PS4
++  // One plugin can be linked in (the exports have fixed names), so the name only labels the log.
++  const std::string label = fmt::format("rexgpu-{} (linked in)", name);
++  GpuAbiVersionFn abi_version_fn = rex_gpu_abi_version;
++  GpuCreateFn create_fn = rex_gpu_create;
++#else
+   auto path = rex::filesystem::GetExecutableFolder() / PluginFileName(name);
++  const std::string label = path.string();
+   if (!std::filesystem::exists(path)) {
+     REXSYS_ERROR(
+         "GPU plugin '{}' not found at {}. Stage it next to the executable "
+         "(GPU_PLUGINS {} in rexglue_configure_target).",
+-        name, path.string(), name);
++        name, label, name);
+     return nullptr;
+   }
+ 
+   platform::DynamicLibrary library;
+   if (!library.Load(path, platform::SymbolResolution::kImmediate)) {
+-    REXSYS_ERROR("GPU plugin '{}' failed to load: {}", name, path.string());
++    REXSYS_ERROR("GPU plugin '{}' failed to load: {}", name, label);
+     return nullptr;
+   }
+ 
+@@ -74,14 +93,15 @@ std::unique_ptr<IGraphicsSystem> LoadGpuPlugin(std::string_view name, std::strin
+   auto create_fn = library.GetSymbol<GpuCreateFn>(kGpuCreateSymbol);
+   if (!abi_version_fn || !create_fn) {
+     REXSYS_ERROR("GPU plugin '{}' is not a rexglue GPU plugin (missing {} / {} exports): {}", name,
+-                 kGpuAbiVersionSymbol, kGpuCreateSymbol, path.string());
++                 kGpuAbiVersionSymbol, kGpuCreateSymbol, label);
+     return nullptr;
+   }
++#endif
+ 
+   uint32_t plugin_abi = abi_version_fn();
+   if (plugin_abi != kGpuPluginAbiVersion) {
+     REXSYS_ERROR("GPU plugin '{}' has ABI version {}, host expects {}: {}", name, plugin_abi,
+-                 kGpuPluginAbiVersion, path.string());
++                 kGpuPluginAbiVersion, label);
+     return nullptr;
+   }
+ 
+@@ -97,8 +117,10 @@ std::unique_ptr<IGraphicsSystem> LoadGpuPlugin(std::string_view name, std::strin
+     return nullptr;
+   }
+ 
++#if !REX_PLATFORM_PS4
+   LoadedPlugins().push_back(std::move(library));
+-  REXSYS_DEBUG("GPU plugin '{}' loaded ({})", name, path.filename().string());
++#endif
++  REXSYS_DEBUG("GPU plugin '{}' loaded ({})", name, label);
+   return std::unique_ptr<IGraphicsSystem>(graphics_system);
+ }
+ 
