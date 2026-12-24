@@ -110,6 +110,9 @@ jobs:
         with:
           ref: ${{ env.REXGLUE_REF }}
           submodules: ${{ env.REXGLUE_FULL_SUBMODULES }}
+      # The SDK's own fma/fmaf objects, linked as the PS4 links them (patch 0008), against FMA3.
+      - name: SDK fma and fmaf match x86 FMA3 bit for bit
+        run: tests/libm/check.sh "$OO_PS4_TOOLCHAIN/lib/libc.a" "$GITHUB_WORKSPACE/.rexglue"
       - name: Build (all errors in one pass)
         run: |
           set -uo pipefail

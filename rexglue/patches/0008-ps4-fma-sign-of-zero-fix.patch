@@ -1,0 +1,47 @@
+diff --git a/src/core/CMakeLists.txt b/src/core/CMakeLists.txt
+index 54bd6f0..067812f 100644
+--- a/src/core/CMakeLists.txt
++++ b/src/core/CMakeLists.txt
+@@ -74,6 +74,9 @@ elseif(UNIX OR PS4)
+         system_posix.cpp
+         threading_posix.cpp
+     )
++    if(PS4)
++        target_sources(rexcore PRIVATE fma_ps4.cpp)
++    endif()
+ endif()
+ 
+ # Xenos data-format layer (stateless; headers under include/rex/graphics/).
+diff --git a/src/core/fma_ps4.cpp b/src/core/fma_ps4.cpp
+new file mode 100644
+index 0000000..87f33a6
+--- /dev/null
++++ b/src/core/fma_ps4.cpp
+@@ -0,0 +1,14 @@
++// The PS4 SDK's libc is musl with its 2017 fma, from before musl's 2024 fix "math: fix fma(x,y,0)
++// when x*y rounds to -0": fma(tiny, -tiny, +0) returned +0 where IEEE 754 (and x86 FMA3, which the
++// PC builds use) gives -0. Every PS4 link wraps fma (-Wl,--wrap=fma) through this; the toolchain's
++// tests/libm checks it, with the SDK's own fma, against FMA3 bit for bit.
++// Built for the PS4 only (CMake), and for the host by that test.
++extern "C" double __real_fma(double x, double y, double z);
++
++extern "C" double __wrap_fma(double x, double y, double z) {
++  // x, y nonzero (or inf/NaN) and z == 0: fma is x*y in every rounding mode; musl's fix.
++  if (z == 0 && x != 0 && y != 0) {
++    return x * y;
++  }
++  return __real_fma(x, y, z);
++}
+diff --git a/src/system/CMakeLists.txt b/src/system/CMakeLists.txt
+index c2ee622..7a0a8e0 100644
+--- a/src/system/CMakeLists.txt
++++ b/src/system/CMakeLists.txt
+@@ -110,6 +110,8 @@ if(PS4)
+     endif()
+     # SceNet: the SDK libc's resolver (getaddrinfo) asks libSceNet for the DNS servers.
+     target_link_libraries(rexruntime PUBLIC $<LINK_ONLY:ps4-vkloader> SceNet)
++    # Route every fma call, generated code included, through the SDK libc fix in fma_ps4.cpp.
++    target_link_options(rexruntime PUBLIC "LINKER:--wrap=fma")
+ endif()
+ 
+ if(REXGLUE_ENABLE_TRACY)
