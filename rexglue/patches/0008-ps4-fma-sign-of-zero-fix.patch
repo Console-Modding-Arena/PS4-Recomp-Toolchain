@@ -1,13 +1,15 @@
 diff --git a/src/core/CMakeLists.txt b/src/core/CMakeLists.txt
-index 54bd6f0..067812f 100644
+index 54bd6f0..ca8896b 100644
 --- a/src/core/CMakeLists.txt
 +++ b/src/core/CMakeLists.txt
-@@ -74,6 +74,9 @@ elseif(UNIX OR PS4)
+@@ -74,6 +74,11 @@ elseif(UNIX OR PS4)
          system_posix.cpp
          threading_posix.cpp
      )
 +    if(PS4)
++        # Route every fma call, generated code included, through the SDK libc fix in fma_ps4.cpp.
 +        target_sources(rexcore PRIVATE fma_ps4.cpp)
++        target_link_options(rexcore PUBLIC "LINKER:--wrap=fma")
 +    endif()
  endif()
  
@@ -33,14 +35,14 @@ index 0000000..87f33a6
 +  return __real_fma(x, y, z);
 +}
 diff --git a/src/system/CMakeLists.txt b/src/system/CMakeLists.txt
-index c2ee622..7a0a8e0 100644
+index c2ee622..aba56bd 100644
 --- a/src/system/CMakeLists.txt
 +++ b/src/system/CMakeLists.txt
 @@ -110,6 +110,8 @@ if(PS4)
      endif()
      # SceNet: the SDK libc's resolver (getaddrinfo) asks libSceNet for the DNS servers.
      target_link_libraries(rexruntime PUBLIC $<LINK_ONLY:ps4-vkloader> SceNet)
-+    # Route every fma call, generated code included, through the SDK libc fix in fma_ps4.cpp.
++    # rexcore's fma wrap (src/core), passed on: rexcore is linked PRIVATE.
 +    target_link_options(rexruntime PUBLIC "LINKER:--wrap=fma")
  endif()
  
