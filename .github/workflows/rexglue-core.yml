@@ -188,13 +188,14 @@ jobs:
       - if: matrix.ui == 'headless'
         name: Headless UI loop test
         run: ./build-linux/headless_ui
-      - name: Input and audio unit tests (pad mapping, keystrokes, frame queue, s16 conversion)
+      - name: Unit tests for our patches (pad mapping, keystrokes, frame queue, s16, cvar command line)
         run: |
           set -euo pipefail
           t=$(find build-linux .rexglue/out -name unit_tests -type f -perm -u+x | head -1)
           [ -n "$t" ] || { echo "unit_tests was not built"; exit 1; }
           "$t" "[input]"
           "$t" "[audio]"
+          "$t" "[cvar]"
 
   stack:
     name: our patches apply on top of WWE upstream's SDK patches
