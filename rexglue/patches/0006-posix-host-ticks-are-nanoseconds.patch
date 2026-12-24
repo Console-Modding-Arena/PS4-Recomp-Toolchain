@@ -1,0 +1,56 @@
+diff --git a/src/core/clock_posix.cpp b/src/core/clock_posix.cpp
+index 9cb0256..307ed1c 100644
+--- a/src/core/clock_posix.cpp
++++ b/src/core/clock_posix.cpp
+@@ -26,13 +26,10 @@ uint64_t Clock::host_tick_frequency_platform() {
+   mach_timebase_info(&info);
+   return (uint64_t)((1000000000ull * (uint64_t)info.denom) / (uint64_t)info.numer);
+ #else
+-  timespec res;
+-  int error = clock_getres(CLOCK_MONOTONIC_RAW, &res);
+-  assert_zero(error);
+-  assert_zero(res.tv_sec);  // Sub second resolution is required.
+-
+-  // Convert nano seconds to hertz. Resolution is 1ns on most systems.
+-  return 1000000000ull / res.tv_nsec;
++  // host_tick_count_platform counts nanoseconds (clock_gettime's unit), whatever the clock's
++  // resolution. Deriving this from clock_getres ran guest time fast on any system whose
++  // resolution is coarser than 1 ns: FreeBSD, and so the PS4, report 1e9 / timecounter frequency.
++  return 1000000000ull;
+ #endif
+ }
+ 
+diff --git a/tests/unit/CMakeLists.txt b/tests/unit/CMakeLists.txt
+index 1f98955..0c956c2 100644
+--- a/tests/unit/CMakeLists.txt
++++ b/tests/unit/CMakeLists.txt
+@@ -10,6 +10,7 @@ add_executable(unit_tests
+     core/hash_test.cpp
+     core/stream_test.cpp
+     core/chrono_test.cpp
++    core/clock_test.cpp
+     ppc/import_function_test.cpp
+     ppc/stack_test.cpp
+     system/guest_path_test.cpp
+diff --git a/tests/unit/core/clock_test.cpp b/tests/unit/core/clock_test.cpp
+new file mode 100644
+index 0000000..1c65e91
+--- /dev/null
++++ b/tests/unit/core/clock_test.cpp
+@@ -0,0 +1,16 @@
++#include <catch2/catch_test_macros.hpp>
++
++#include <cstdint>
++
++#include <rex/chrono/clock.h>
++
++using rex::chrono::Clock;
++
++#if !defined(_WIN32) && !defined(__APPLE__)
++TEST_CASE("POSIX host ticks are nanoseconds, so the frequency is 1 GHz", "[clock]") {
++  // The ticks come from clock_gettime, whose unit is the nanosecond whatever the clock's
++  // resolution. A frequency taken from clock_getres runs guest time fast wherever the resolution
++  // is coarser than 1 ns (FreeBSD reports 1e9 / timecounter frequency, rounded up).
++  CHECK(Clock::host_tick_frequency_platform() == 1000000000ull);
++}
++#endif
