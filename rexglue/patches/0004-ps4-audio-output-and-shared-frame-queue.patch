@@ -1,0 +1,867 @@
+diff --git a/include/rex/audio/audio_system.h b/include/rex/audio/audio_system.h
+index 33fd32c..5e3ad9f 100644
+--- a/include/rex/audio/audio_system.h
++++ b/include/rex/audio/audio_system.h
+@@ -14,6 +14,7 @@
+ #include <atomic>
+ #include <queue>
+ 
++#include <rex/assert.h>
+ #include <rex/kernel.h>
+ #include <rex/memory.h>
+ #include <rex/system/interfaces/audio.h>
+@@ -98,4 +99,35 @@ class AudioSystem : public system::IAudioSystem {
+   std::unique_ptr<rex::thread::Event> resume_event_;
+ };
+ 
++/// An AudioSystem whose drivers are built as Driver(memory, semaphore), started with Initialize()
++/// and stopped with Shutdown(): the shape every output backend has.
++template <typename Driver>
++class DriverAudioSystem : public AudioSystem {
++ public:
++  explicit DriverAudioSystem(runtime::FunctionDispatcher* function_dispatcher)
++      : AudioSystem(function_dispatcher) {}
++
++ protected:
++  X_STATUS CreateDriver([[maybe_unused]] size_t index, rex::thread::Semaphore* semaphore,
++                        AudioDriver** out_driver) override {
++    assert_not_null(out_driver);
++    auto driver = new Driver(memory_, semaphore);
++    if (!driver->Initialize()) {
++      driver->Shutdown();
++      delete driver;
++      return X_STATUS_UNSUCCESSFUL;
++    }
++    *out_driver = driver;
++    return X_STATUS_SUCCESS;
++  }
++
++  void DestroyDriver(AudioDriver* driver) override {
++    assert_not_null(driver);
++    auto typed = dynamic_cast<Driver*>(driver);
++    assert_not_null(typed);
++    typed->Shutdown();
++    delete typed;
++  }
++};
++
+ }  // namespace rex::audio
+diff --git a/include/rex/audio/conversion.h b/include/rex/audio/conversion.h
+index 42cdddb..1353e5d 100644
+--- a/include/rex/audio/conversion.h
++++ b/include/rex/audio/conversion.h
+@@ -12,6 +12,7 @@
+ #pragma once
+ 
+ #include <algorithm>
++#include <cmath>
+ #include <cstdint>
+ 
+ #include <rex/assert.h>
+@@ -144,4 +145,13 @@ inline void sequential_6_BE_to_interleaved_2_LE(float* output, const float* inpu
+ }
+ #endif
+ 
++// Interleaved float to signed 16-bit, for outputs that take s16. Clamps again, so it is safe on
++// any input: infinities saturate and NaN is silence. Rounds to nearest, ties to even.
++inline void float_to_s16(int16_t* output, const float* input, size_t count) {
++  for (size_t i = 0; i < count; i++) {
++    const float v = input[i];
++    output[i] = v == v ? static_cast<int16_t>(std::lrint(std::clamp(v, -1.0f, 1.0f) * 32767.0f)) : 0;
++  }
++}
++
+ }  // namespace rex::audio::conversion
+diff --git a/include/rex/audio/frame_queue.h b/include/rex/audio/frame_queue.h
+new file mode 100644
+index 0000000..614ea73
+--- /dev/null
++++ b/include/rex/audio/frame_queue.h
+@@ -0,0 +1,48 @@
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <mutex>
++#include <queue>
++#include <stack>
++
++#include <rex/audio/downmix.h>
++
++namespace rex::audio {
++
++/// Guest audio frames waiting for an output device: one producer (the guest's submit) and one
++/// consumer (the device's pump or callback). Shared by every output backend so they all mix,
++/// mute and fill underruns the same way.
++class FrameQueue {
++ public:
++  static constexpr uint32_t kFrequency = 48000;
++  static constexpr uint32_t kChannels = 6;
++  static constexpr uint32_t kChannelSamples = 256;
++  static constexpr uint32_t kFrameSamples = kChannels * kChannelSamples;
++
++  FrameQueue() = default;
++  FrameQueue(const FrameQueue&) = delete;
++  FrameQueue& operator=(const FrameQueue&) = delete;
++  ~FrameQueue();
++
++  /// Copies one guest frame (six planar channels of big-endian floats). Returns the queue depth.
++  size_t Push(const float* guest_frame);
++
++  /// Mixes the oldest frame into `out` as kChannelSamples interleaved samples of `out_channels`
++  /// (2 or 6), or silence when nothing is queued. Returns whether a frame was consumed: the
++  /// caller then owes the guest one release of its audio semaphore. A muted frame is consumed.
++  bool MixNext(float* out, uint8_t out_channels, const StereoFold& fold, const SurroundMix& mix,
++               float gain, bool mute);
++
++  size_t queued() const;
++
++  /// Drops queued frames and frees the pool. Call once the consumer has stopped.
++  void Clear();
++
++ private:
++  mutable std::mutex mutex_;
++  std::queue<float*> queued_;
++  std::stack<float*> unused_;
++};
++
++}  // namespace rex::audio
+diff --git a/include/rex/audio/ps4/ps4_audio_system.h b/include/rex/audio/ps4/ps4_audio_system.h
+new file mode 100644
+index 0000000..0be92ff
+--- /dev/null
++++ b/include/rex/audio/ps4/ps4_audio_system.h
+@@ -0,0 +1,47 @@
++#pragma once
++
++#include <atomic>
++#include <cstdint>
++#include <thread>
++
++#include <rex/audio/audio_driver.h>
++#include <rex/audio/audio_system.h>
++#include <rex/audio/frame_queue.h>
++#include <rex/thread.h>
++
++namespace rex::audio::ps4 {
++
++/// Plays guest audio on the console's main output port as 48 kHz s16 stereo. A pump thread hands
++/// the port one 256-sample block at a time; sceAudioOutOutput blocks until the port has room, so
++/// it is the clock. An underrun plays silence.
++class PS4AudioDriver : public AudioDriver {
++ public:
++  PS4AudioDriver(memory::Memory* memory, rex::thread::Semaphore* semaphore);
++  ~PS4AudioDriver() override;
++
++  bool Initialize();
++  void SubmitFrame(uint32_t frame_ptr) override;
++  void Shutdown();
++
++ private:
++  void Pump();
++
++  rex::thread::Semaphore* semaphore_ = nullptr;
++  int32_t port_ = -1;
++  FrameQueue frames_;
++  std::atomic<bool> running_{false};
++  std::thread pump_;
++};
++
++class PS4AudioSystem : public DriverAudioSystem<PS4AudioDriver> {
++ public:
++  using DriverAudioSystem::DriverAudioSystem;
++
++  static bool IsAvailable() { return true; }
++
++  static std::unique_ptr<AudioSystem> Create(runtime::FunctionDispatcher* function_dispatcher) {
++    return std::make_unique<PS4AudioSystem>(function_dispatcher);
++  }
++};
++
++}  // namespace rex::audio::ps4
+diff --git a/include/rex/audio/sdl/sdl_audio_driver.h b/include/rex/audio/sdl/sdl_audio_driver.h
+index f8949ca..d0cea46 100644
+--- a/include/rex/audio/sdl/sdl_audio_driver.h
++++ b/include/rex/audio/sdl/sdl_audio_driver.h
+@@ -11,14 +11,12 @@
+ 
+ #pragma once
+ 
+-#include <mutex>
+-#include <queue>
+-#include <stack>
+-
+ #include <rex/audio/audio_driver.h>
++#include <rex/audio/frame_queue.h>
+ #include <rex/thread.h>
+ 
+-#include <SDL3/SDL.h>
++// SDL itself stays out of this header so builds without SDL can still include it.
++struct SDL_AudioStream;
+ 
+ namespace rex::audio::sdl {
+ 
+@@ -41,14 +39,7 @@ class SDLAudioDriver : public AudioDriver {
+   bool sdl_initialized_ = false;
+   uint8_t sdl_device_channels_ = 0;
+ 
+-  static const uint32_t frame_frequency_ = 48000;
+-  static const uint32_t frame_channels_ = 6;
+-  static const uint32_t channel_samples_ = 256;
+-  static const uint32_t frame_samples_ = frame_channels_ * channel_samples_;
+-  static const uint32_t frame_size_ = sizeof(float) * frame_samples_;
+-  std::queue<float*> frames_queued_ = {};
+-  std::stack<float*> frames_unused_ = {};
+-  std::mutex frames_mutex_ = {};
++  FrameQueue frames_;
+ };
+ 
+ }  // namespace rex::audio::sdl
+diff --git a/include/rex/audio/sdl/sdl_audio_system.h b/include/rex/audio/sdl/sdl_audio_system.h
+index 471149c..f35edf4 100644
+--- a/include/rex/audio/sdl/sdl_audio_system.h
++++ b/include/rex/audio/sdl/sdl_audio_system.h
+@@ -12,24 +12,19 @@
+ #pragma once
+ 
+ #include <rex/audio/audio_system.h>
++#include <rex/audio/sdl/sdl_audio_driver.h>
+ 
+ namespace rex::audio::sdl {
+ 
+-class SDLAudioSystem : public AudioSystem {
++class SDLAudioSystem : public DriverAudioSystem<SDLAudioDriver> {
+  public:
+-  explicit SDLAudioSystem(runtime::FunctionDispatcher* function_dispatcher);
+-  ~SDLAudioSystem() override;
++  using DriverAudioSystem::DriverAudioSystem;
+ 
+   static bool IsAvailable() { return true; }
+ 
+-  static std::unique_ptr<AudioSystem> Create(runtime::FunctionDispatcher* function_dispatcher);
+-
+-  X_STATUS CreateDriver(size_t index, rex::thread::Semaphore* semaphore,
+-                        AudioDriver** out_driver) override;
+-  void DestroyDriver(AudioDriver* driver) override;
+-
+- protected:
+-  void Initialize() override;
++  static std::unique_ptr<AudioSystem> Create(runtime::FunctionDispatcher* function_dispatcher) {
++    return std::make_unique<SDLAudioSystem>(function_dispatcher);
++  }
+ };
+ 
+ }  // namespace rex::audio::sdl
+diff --git a/src/audio/CMakeLists.txt b/src/audio/CMakeLists.txt
+index 9fb31cb..7e0343b 100644
+--- a/src/audio/CMakeLists.txt
++++ b/src/audio/CMakeLists.txt
+@@ -6,14 +6,17 @@ add_library(rexaudio OBJECT
+     audio_driver.cpp
+     audio_system.cpp
+     downmix.cpp
++    frame_queue.cpp
+     xma_context.cpp
+     xma_decoder.cpp
+     xma_register_file.cpp
+     # NOP backend (always available)
+     nop/nop_audio_system.cpp
+ )
+-if(NOT REXGLUE_HEADLESS_UI)
+-    target_sources(rexaudio PRIVATE sdl/sdl_audio_system.cpp sdl/sdl_audio_driver.cpp)
++if(PS4)
++    target_sources(rexaudio PRIVATE ps4/ps4_audio_driver.cpp)
++elseif(NOT REXGLUE_HEADLESS_UI)
++    target_sources(rexaudio PRIVATE sdl/sdl_audio_driver.cpp)
+ endif()
+ add_library(rex::audio ALIAS rexaudio)
+ 
+@@ -39,6 +42,8 @@ target_link_libraries(rexaudio
+     PUBLIC rexcore
+     PRIVATE libavcodec libavutil
+ )
+-if(NOT REXGLUE_HEADLESS_UI)
++if(PS4)
++    target_link_libraries(rexaudio PUBLIC SceAudioOut)
++elseif(NOT REXGLUE_HEADLESS_UI)
+     target_link_libraries(rexaudio PUBLIC SDL3::SDL3)
+ endif()
+diff --git a/src/audio/frame_queue.cpp b/src/audio/frame_queue.cpp
+new file mode 100644
+index 0000000..2f8ad51
+--- /dev/null
++++ b/src/audio/frame_queue.cpp
+@@ -0,0 +1,82 @@
++#include <cstring>
++
++#include <rex/assert.h>
++#include <rex/audio/conversion.h>
++#include <rex/audio/flags.h>
++#include <rex/audio/frame_queue.h>
++#include <rex/cvar.h>
++
++REXCVAR_DEFINE_BOOL(audio_mute, false, "Audio", "Mute audio output");
++
++namespace rex::audio {
++
++FrameQueue::~FrameQueue() {
++  Clear();
++}
++
++size_t FrameQueue::Push(const float* guest_frame) {
++  float* frame = nullptr;
++  {
++    std::lock_guard<std::mutex> guard(mutex_);
++    if (!unused_.empty()) {
++      frame = unused_.top();
++      unused_.pop();
++    }
++  }
++  if (!frame) {
++    frame = new float[kFrameSamples];
++  }
++  std::memcpy(frame, guest_frame, kFrameSamples * sizeof(float));
++  std::lock_guard<std::mutex> guard(mutex_);
++  queued_.push(frame);
++  return queued_.size();
++}
++
++bool FrameQueue::MixNext(float* out, uint8_t out_channels, const StereoFold& fold,
++                         const SurroundMix& mix, float gain, bool mute) {
++  const size_t len = sizeof(float) * kChannelSamples * out_channels;
++  std::lock_guard<std::mutex> guard(mutex_);
++  if (queued_.empty()) {
++    std::memset(out, 0, len);
++    return false;
++  }
++  float* frame = queued_.front();
++  queued_.pop();
++  if (mute) {
++    std::memset(out, 0, len);
++  } else {
++    switch (out_channels) {
++      case 2:
++        conversion::sequential_6_BE_to_interleaved_2_LE(out, frame, kChannelSamples, fold, gain);
++        break;
++      case 6:
++        conversion::sequential_6_BE_to_interleaved_6_LE(out, frame, kChannelSamples, mix, gain);
++        break;
++      default:
++        assert_unhandled_case(out_channels);
++        std::memset(out, 0, len);
++        break;
++    }
++  }
++  unused_.push(frame);
++  return true;
++}
++
++size_t FrameQueue::queued() const {
++  std::lock_guard<std::mutex> guard(mutex_);
++  return queued_.size();
++}
++
++void FrameQueue::Clear() {
++  std::lock_guard<std::mutex> guard(mutex_);
++  while (!unused_.empty()) {
++    delete[] unused_.top();
++    unused_.pop();
++  }
++  while (!queued_.empty()) {
++    delete[] queued_.front();
++    queued_.pop();
++  }
++}
++
++}  // namespace rex::audio
+diff --git a/src/audio/ps4/ps4_audio_driver.cpp b/src/audio/ps4/ps4_audio_driver.cpp
+new file mode 100644
+index 0000000..e0e5f0e
+--- /dev/null
++++ b/src/audio/ps4/ps4_audio_driver.cpp
+@@ -0,0 +1,115 @@
++#include <algorithm>
++#include <chrono>
++#include <iterator>
++
++#include <orbis/AudioOut.h>
++
++#include <rex/assert.h>
++#include <rex/audio/conversion.h>
++#include <rex/audio/flags.h>
++#include <rex/audio/ps4/ps4_audio_system.h>
++#include <rex/logging.h>
++
++// Facts about the port, measured on hardware and recorded in the porting kit's
++// services/audio/orbis_audio.h: 48 kHz only, grain a multiple of 256, opened by the system user,
++// can open silent until its volume is set, and a close may never give the port back.
++namespace {
++
++constexpr int32_t kSystemUser = 0xFF;
++constexpr int32_t kVolumeFlagLR = 0x3;       // left | right channel
++constexpr int32_t kVolume0dB = 32768;
++constexpr uint32_t kOutChannels = 2;
++constexpr uint32_t kBlockSamples = rex::audio::FrameQueue::kChannelSamples;
++static_assert(kBlockSamples % 256 == 0 && kBlockSamples <= 2048, "port grain");
++static_assert(rex::audio::FrameQueue::kFrequency == 48000, "the port takes 48 kHz only");
++
++// Opened once per process and never closed, so a driver rebuilt after a shutdown reuses it.
++// That is correct whether or not Close gives the port back; the kit records both claims.
++int32_t MainPort() {
++  static const int32_t port = [] {
++    int32_t r = sceAudioOutInit();
++    if (r < 0 && static_cast<uint32_t>(r) != ORBIS_AUDIO_OUT_ERROR_ALREADY_INIT) {
++      REXAPU_ERROR("sceAudioOutInit failed: 0x{:08X}", static_cast<uint32_t>(r));
++      return r;
++    }
++    const int32_t handle = sceAudioOutOpen(kSystemUser, ORBIS_AUDIO_OUT_PORT_TYPE_MAIN, 0,
++                                           kBlockSamples, rex::audio::FrameQueue::kFrequency,
++                                           ORBIS_AUDIO_OUT_PARAM_FORMAT_S16_STEREO);
++    if (handle < 0) {
++      REXAPU_ERROR("sceAudioOutOpen failed: 0x{:08X}", static_cast<uint32_t>(handle));
++      return handle;
++    }
++    int32_t volume[kOutChannels] = {kVolume0dB, kVolume0dB};
++    r = sceAudioOutSetVolume(handle, kVolumeFlagLR, volume);
++    if (r < 0) {
++      REXAPU_WARN("sceAudioOutSetVolume failed: 0x{:08X}; the port may be silent",
++                  static_cast<uint32_t>(r));
++    }
++    REXAPU_INFO("audio port 0x{:08X}: 48000 Hz s16 stereo, {} samples per block", handle,
++                kBlockSamples);
++    return handle;
++  }();
++  return port;
++}
++
++}  // namespace
++
++namespace rex::audio::ps4 {
++
++PS4AudioDriver::PS4AudioDriver(memory::Memory* memory, rex::thread::Semaphore* semaphore)
++    : AudioDriver(memory), semaphore_(semaphore) {}
++
++PS4AudioDriver::~PS4AudioDriver() {
++  assert_false(pump_.joinable());
++}
++
++bool PS4AudioDriver::Initialize() {
++  port_ = MainPort();
++  if (port_ < 0) {
++    return false;
++  }
++  running_.store(true, std::memory_order_release);
++  pump_ = std::thread([this] { Pump(); });
++  return true;
++}
++
++void PS4AudioDriver::SubmitFrame(uint32_t frame_ptr) {
++  frames_.Push(memory_->TranslateVirtual<float*>(frame_ptr));
++}
++
++void PS4AudioDriver::Shutdown() {
++  running_.store(false, std::memory_order_release);
++  if (pump_.joinable()) {
++    pump_.join();  // at most one block, about 5.3 ms
++  }
++  frames_.Clear();
++}
++
++void PS4AudioDriver::Pump() {
++  float mixed[kBlockSamples * kOutChannels];
++  int16_t block[kBlockSamples * kOutChannels];
++  uint32_t failures = 0;
++  while (running_.load(std::memory_order_acquire)) {
++    const bool consumed = frames_.MixNext(mixed, kOutChannels, GetStereoFold(), GetSurroundMix(),
++                                          GetOutputGain(), REXCVAR_GET(audio_mute));
++    conversion::float_to_s16(block, mixed, std::size(block));
++    const int32_t r = sceAudioOutOutput(port_, block);
++    if (r < 0) {
++      if (failures++ < 10) {
++        REXAPU_ERROR("sceAudioOutOutput failed: 0x{:08X}", static_cast<uint32_t>(r));
++      }
++      // It did not block, so keep the guest's clock: one block of real time.
++      std::this_thread::sleep_for(std::chrono::microseconds(1000000 * kBlockSamples /
++                                                            FrameQueue::kFrequency));
++    }
++    if (consumed) {
++      auto ret = semaphore_->Release(1, nullptr);
++      assert_true(ret);
++    }
++  }
++  // Leave the port on silence rather than on the last block.
++  std::fill(std::begin(block), std::end(block), int16_t(0));
++  sceAudioOutOutput(port_, block);
++}
++
++}  // namespace rex::audio::ps4
+diff --git a/src/audio/sdl/sdl_audio_driver.cpp b/src/audio/sdl/sdl_audio_driver.cpp
+index 20a2cd8..9a4eb84 100644
+--- a/src/audio/sdl/sdl_audio_driver.cpp
++++ b/src/audio/sdl/sdl_audio_driver.cpp
+@@ -17,6 +17,7 @@
+ #include <rex/audio/conversion.h>
+ #include <rex/audio/downmix.h>
+ #include <rex/audio/flags.h>
++#include <rex/audio/flags.h>
+ #include <rex/audio/sdl/sdl_audio_driver.h>
+ #include <rex/cvar.h>
+ #include <rex/dbg.h>
+@@ -24,16 +25,13 @@
+ #include <rex/perf/counter.h>
+ #include <SDL3/SDL.h>
+ 
+-REXCVAR_DEFINE_BOOL(audio_mute, false, "Audio", "Mute audio output");
+-
+ namespace rex::audio::sdl {
+ 
+ SDLAudioDriver::SDLAudioDriver(memory::Memory* memory, rex::thread::Semaphore* semaphore)
+     : AudioDriver(memory), semaphore_(semaphore) {}
+ 
+ SDLAudioDriver::~SDLAudioDriver() {
+-  assert_true(frames_queued_.empty());
+-  assert_true(frames_unused_.empty());
++  assert_true(frames_.queued() == 0);
+ }
+ 
+ bool SDLAudioDriver::Initialize() {
+@@ -51,10 +49,10 @@ bool SDLAudioDriver::Initialize() {
+ 
+   SDL_AudioSpec desired_spec = {};
+   SDL_AudioSpec obtained_spec = {};
+-  desired_spec.freq = frame_frequency_;
++  desired_spec.freq = FrameQueue::kFrequency;
+   desired_spec.format = SDL_AUDIO_F32LE;
+-  desired_spec.channels = frame_channels_;
+-  sdl_device_channels_ = frame_channels_;
++  desired_spec.channels = FrameQueue::kChannels;
++  sdl_device_channels_ = FrameQueue::kChannels;
+   sdl_stream_ = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &desired_spec,
+                                           SDLCallback, this);
+   if (!sdl_stream_) {
+@@ -110,32 +108,15 @@ bool SDLAudioDriver::Initialize() {
+ }
+ 
+ void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
+-  const auto input_frame = memory_->TranslateVirtual<float*>(frame_ptr);
+-  float* output_frame;
+-  {
+-    std::unique_lock<std::mutex> guard(frames_mutex_);
+-    if (frames_unused_.empty()) {
+-      output_frame = new float[frame_samples_];
+-    } else {
+-      output_frame = frames_unused_.top();
+-      frames_unused_.pop();
+-    }
+-  }
+-
+-  std::memcpy(output_frame, input_frame, frame_samples_ * sizeof(float));
++  const size_t depth = frames_.Push(memory_->TranslateVirtual<float*>(frame_ptr));
+ 
+   static uint32_t sdl_submit_count = 0;
+   if (sdl_submit_count < 10) {
+     REXAPU_DEBUG("SDLAudioDriver::SubmitFrame: frame_ptr={:08X} queued_count={}", frame_ptr,
+-                 frames_queued_.size() + 1);
++                 depth);
+     sdl_submit_count++;
+   }
+-
+-  {
+-    std::unique_lock<std::mutex> guard(frames_mutex_);
+-    frames_queued_.push(output_frame);
+-    PROFILE_BUFFER_QUEUE_DEPTH(static_cast<int64_t>(frames_queued_.size()));
+-  }
++  PROFILE_BUFFER_QUEUE_DEPTH(static_cast<int64_t>(depth));
+ }
+ 
+ void SDLAudioDriver::Shutdown() {
+@@ -147,15 +128,7 @@ void SDLAudioDriver::Shutdown() {
+     SDL_QuitSubSystem(SDL_INIT_AUDIO);
+     sdl_initialized_ = false;
+   }
+-  std::unique_lock<std::mutex> guard(frames_mutex_);
+-  while (!frames_unused_.empty()) {
+-    delete[] frames_unused_.top();
+-    frames_unused_.pop();
+-  }
+-  while (!frames_queued_.empty()) {
+-    delete[] frames_queued_.front();
+-    frames_queued_.pop();
+-  }
++  frames_.Clear();
+ }
+ 
+ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int additional_amount,
+@@ -167,7 +140,7 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
+   }
+   const auto driver = static_cast<SDLAudioDriver*>(userdata);
+   const int sample_count =
+-      static_cast<int>(channel_samples_ * std::max<uint8_t>(driver->sdl_device_channels_, 1));
++      static_cast<int>(FrameQueue::kChannelSamples * std::max<uint8_t>(driver->sdl_device_channels_, 1));
+   const int len = static_cast<int>(sizeof(float) * sample_count);
+   float* data = SDL_stack_alloc(float, sample_count);
+   if (!data) {
+@@ -178,51 +151,25 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
+   const StereoFold fold = GetStereoFold();
+   const SurroundMix mix = GetSurroundMix();
+   const float gain = GetOutputGain();
++  const bool mute = REXCVAR_GET(audio_mute);
+   while (additional_amount > 0) {
+     static uint32_t sdl_callback_count = 0;
+-    std::unique_lock<std::mutex> guard(driver->frames_mutex_);
+-    if (driver->frames_queued_.empty()) {
+-      if (sdl_callback_count < 10) {
+-        REXAPU_DEBUG("SDLCallback: no frames queued (silence)");
+-        sdl_callback_count++;
+-      }
+-      std::memset(data, 0, len);
+-      if (!SDL_PutAudioStreamData(stream, data, len)) {
+-        REXAPU_ERROR("SDL_PutAudioStreamData() failed while filling silence: {}", SDL_GetError());
+-        break;
+-      }
+-      additional_amount -= len;
+-    } else {
+-      auto buffer = driver->frames_queued_.front();
+-      driver->frames_queued_.pop();
+-      if (REXCVAR_GET(audio_mute)) {
+-        std::memset(data, 0, len);
+-      } else {
+-        switch (driver->sdl_device_channels_) {
+-          case 2:
+-            conversion::sequential_6_BE_to_interleaved_2_LE(data, buffer, channel_samples_, fold,
+-                                                            gain);
+-            break;
+-          case 6:
+-            conversion::sequential_6_BE_to_interleaved_6_LE(data, buffer, channel_samples_, mix,
+-                                                            gain);
+-            break;
+-          default:
+-            assert_unhandled_case(driver->sdl_device_channels_);
+-            break;
+-        }
+-      }
+-      if (!SDL_PutAudioStreamData(stream, data, len)) {
+-        REXAPU_ERROR("SDL_PutAudioStreamData() failed: {}", SDL_GetError());
+-        driver->frames_unused_.push(buffer);
+-        break;
+-      }
+-      driver->frames_unused_.push(buffer);
+-
++    const bool consumed =
++        driver->frames_.MixNext(data, driver->sdl_device_channels_, fold, mix, gain, mute);
++    if (!consumed && sdl_callback_count < 10) {
++      REXAPU_DEBUG("SDLCallback: no frames queued (silence)");
++      sdl_callback_count++;
++    }
++    if (!SDL_PutAudioStreamData(stream, data, len)) {
++      REXAPU_ERROR("SDL_PutAudioStreamData() failed{}: {}", consumed ? "" : " while filling silence",
++                   SDL_GetError());
++      break;
++    }
++    if (consumed) {
+       auto ret = driver->semaphore_->Release(1, nullptr);
+       assert_true(ret);
+-      additional_amount -= len;
+     }
++    additional_amount -= len;
+   }
+   SDL_stack_free(data);
+ }
+diff --git a/src/ui/rex_app.cpp b/src/ui/rex_app.cpp
+index ddfbeb2..41258f4 100644
+--- a/src/ui/rex_app.cpp
++++ b/src/ui/rex_app.cpp
+@@ -46,7 +46,9 @@
+ #include <filesystem>
+ #include <string_view>
+ 
+-#if REX_UI_HEADLESS
++#if REX_PLATFORM_PS4
++#include <rex/audio/ps4/ps4_audio_system.h>
++#elif REX_UI_HEADLESS
+ #include <rex/audio/nop/nop_audio_system.h>
+ #endif
+ 
+@@ -303,7 +305,9 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
+ 
+ bool ReXApp::SetupPresentation() {
+   config_.gpu_plugin = REXCVAR_GET(gpu_plugin);
+-#if REX_UI_HEADLESS
++#if REX_PLATFORM_PS4
++  config_.audio_factory = REX_AUDIO_BACKEND(rex::audio::ps4::PS4AudioSystem);
++#elif REX_UI_HEADLESS
+   config_.audio_factory = REX_AUDIO_BACKEND(rex::audio::nop::NopAudioSystem);  // no SDL audio
+ #else
+   config_.audio_factory = REX_AUDIO_BACKEND(rex::audio::sdl::SDLAudioSystem);
+diff --git a/tests/unit/CMakeLists.txt b/tests/unit/CMakeLists.txt
+index 2d06c00..1f98955 100644
+--- a/tests/unit/CMakeLists.txt
++++ b/tests/unit/CMakeLists.txt
+@@ -15,6 +15,7 @@ add_executable(unit_tests
+     system/guest_path_test.cpp
+     system/achievement_manager_test.cpp
+     system/function_dispatcher_test.cpp
++    audio/frame_queue_test.cpp
+     input/input_assignment_test.cpp
+     input/keystroke_synth_test.cpp
+     input/ps4_pad_mapping_test.cpp
+diff --git a/tests/unit/audio/frame_queue_test.cpp b/tests/unit/audio/frame_queue_test.cpp
+new file mode 100644
+index 0000000..15a86b2
+--- /dev/null
++++ b/tests/unit/audio/frame_queue_test.cpp
+@@ -0,0 +1,154 @@
++#include <catch2/catch_test_macros.hpp>
++
++#include <array>
++#include <cmath>
++#include <cstdint>
++#include <limits>
++#include <thread>
++#include <vector>
++
++#include <rex/audio/conversion.h>
++#include <rex/audio/frame_queue.h>
++#include <rex/types.h>
++
++using namespace rex::audio;
++
++namespace {
++
++constexpr uint32_t kCh = FrameQueue::kChannelSamples;
++
++// A guest frame: six planar channels of big-endian floats, channel c holding value[c].
++std::vector<float> GuestFrame(std::array<float, 6> value) {
++  std::vector<float> f(FrameQueue::kFrameSamples);
++  for (uint32_t c = 0; c < 6; ++c)
++    for (uint32_t s = 0; s < kCh; ++s) f[c * kCh + s] = rex::byte_swap(value[c]);
++  return f;
++}
++
++bool MixStereo(FrameQueue& q, std::vector<float>& out, bool mute = false, float gain = 1.0f) {
++  out.assign(kCh * 2, 123.0f);
++  return q.MixNext(out.data(), 2, StereoFold{}, SurroundMix{}, gain, mute);
++}
++
++bool AllZero(const std::vector<float>& v) {
++  for (float x : v)
++    if (x != 0.0f) return false;
++  return true;
++}
++
++}  // namespace
++
++TEST_CASE("frame queue: underrun gives silence and owes the guest nothing", "[audio]") {
++  FrameQueue q;
++  std::vector<float> out;
++  CHECK_FALSE(MixStereo(q, out));
++  CHECK(AllZero(out));
++  std::vector<float> six(kCh * 6, 7.0f);
++  CHECK_FALSE(q.MixNext(six.data(), 6, StereoFold{}, SurroundMix{}, 1.0f, false));
++  for (float x : six) CHECK(x == 0.0f);
++}
++
++TEST_CASE("frame queue: frames come out in order, then silence", "[audio]") {
++  FrameQueue q;
++  CHECK(q.Push(GuestFrame({0.25f, 0, 0, 0, 0, 0}).data()) == 1);
++  CHECK(q.Push(GuestFrame({0.5f, 0, 0, 0, 0, 0}).data()) == 2);
++  std::vector<float> out;
++  const float scale = StereoFold{}.scale;
++  REQUIRE(MixStereo(q, out));
++  CHECK(out[0] == 0.25f * scale);
++  CHECK(out[1] == 0.0f);
++  REQUIRE(MixStereo(q, out));
++  CHECK(out[0] == 0.5f * scale);
++  CHECK_FALSE(MixStereo(q, out));
++  CHECK(AllZero(out));
++}
++
++TEST_CASE("frame queue: stereo and 5.1 match the shared conversions", "[audio]") {
++  const auto frame = GuestFrame({0.1f, -0.2f, 0.3f, 0.4f, -0.5f, 0.6f});
++  FrameQueue q;
++  q.Push(frame.data());
++  q.Push(frame.data());
++
++  std::vector<float> got(kCh * 2), want(kCh * 2);
++  REQUIRE(q.MixNext(got.data(), 2, StereoFold{}, SurroundMix{}, 0.8f, false));
++  conversion::sequential_6_BE_to_interleaved_2_LE(want.data(), frame.data(), kCh, StereoFold{},
++                                                  0.8f);
++  CHECK(got == want);
++
++  std::vector<float> got6(kCh * 6), want6(kCh * 6);
++  REQUIRE(q.MixNext(got6.data(), 6, StereoFold{}, SurroundMix{}, 0.8f, false));
++  conversion::sequential_6_BE_to_interleaved_6_LE(want6.data(), frame.data(), kCh, SurroundMix{},
++                                                  0.8f);
++  CHECK(got6 == want6);
++}
++
++TEST_CASE("frame queue: mute plays silence but still consumes the frame", "[audio]") {
++  FrameQueue q;
++  q.Push(GuestFrame({0.9f, 0.9f, 0.9f, 0.9f, 0.9f, 0.9f}).data());
++  std::vector<float> out;
++  CHECK(MixStereo(q, out, /*mute=*/true));
++  CHECK(AllZero(out));
++  CHECK(q.queued() == 0);
++}
++
++TEST_CASE("frame queue: clear drops what is queued (shutdown while playing)", "[audio]") {
++  FrameQueue q;
++  for (int i = 0; i < 5; ++i) q.Push(GuestFrame({0.5f, 0, 0, 0, 0, 0}).data());
++  q.Clear();
++  CHECK(q.queued() == 0);
++  std::vector<float> out;
++  CHECK_FALSE(MixStereo(q, out));
++  // Usable again after a clear.
++  q.Push(GuestFrame({0.5f, 0, 0, 0, 0, 0}).data());
++  CHECK(MixStereo(q, out));
++}
++
++TEST_CASE("frame queue: one producer, one consumer, nothing lost or reordered", "[audio]") {
++  FrameQueue q;
++  constexpr int kFrames = 2000;
++  std::thread producer([&] {
++    for (int i = 1; i <= kFrames; ++i) {
++      // Value i / 4096 is exact in float and stays under 1.0 after the fold scale.
++      q.Push(GuestFrame({float(i) / 4096.0f, 0, 0, 0, 0, 0}).data());
++    }
++  });
++  std::vector<float> out;
++  int next = 1;
++  const float scale = StereoFold{}.scale;
++  while (next <= kFrames) {
++    if (MixStereo(q, out)) {
++      REQUIRE(out[0] == (float(next) / 4096.0f) * scale);
++      ++next;
++    }
++  }
++  producer.join();
++  CHECK_FALSE(MixStereo(q, out));
++}
++
++TEST_CASE("float to s16: ends, centre, rounding and clamping", "[audio]") {
++  const float in[] = {0.0f,  -0.0f, 1.0f,  -1.0f, 0.5f, -0.5f, 2.0f, -2.0f,
++                      1e-40f, 1.0f / 32767.0f};
++  int16_t out[std::size(in)];
++  conversion::float_to_s16(out, in, std::size(in));
++  CHECK(out[0] == 0);
++  CHECK(out[1] == 0);
++  CHECK(out[2] == 32767);
++  CHECK(out[3] == -32767);
++  CHECK(out[4] == 16384);  // 16383.5 rounds to even
++  CHECK(out[5] == -16384);
++  CHECK(out[6] == 32767);
++  CHECK(out[7] == -32767);
++  CHECK(out[8] == 0);  // subnormal
++  CHECK(out[9] == 1);
++}
++
++TEST_CASE("float to s16: infinities clamp and NaN is silence", "[audio]") {
++  const float in[] = {std::numeric_limits<float>::infinity(),
++                      -std::numeric_limits<float>::infinity(),
++                      std::numeric_limits<float>::quiet_NaN()};
++  int16_t out[3];
++  conversion::float_to_s16(out, in, 3);
++  CHECK(out[0] == 32767);
++  CHECK(out[1] == -32767);
++  CHECK(out[2] == 0);
++}
