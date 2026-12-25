@@ -6,6 +6,7 @@
 // Order: safe first; the guest memory layout and fault handling last, each announced, so a crash
 // shows where it happened. INFO lines are facts to learn; PASS/FAIL lines are requirements.
 #include <atomic>
+#include <csignal>
 #include <chrono>
 #include <cstdint>
 #include <climits>
@@ -23,6 +24,10 @@
 #include <rex/memory/utils.h>
 #include <rex/thread.h>
 #include <rex/thread/fiber.h>
+
+#include <fcntl.h>
+#include <pthread.h>
+#include <unistd.h>
 
 #include "../common/fault_probe.h"
 #include "../common/harness.h"
@@ -170,6 +175,60 @@ struct FakeBackend {
 constexpr size_t kC = mem::ChunkedMapping::kChunk;
 uint8_t* const kFakeA = reinterpret_cast<uint8_t*>(uintptr_t(0x100000000));  // never dereferenced
 uint8_t* const kFakeB = reinterpret_cast<uint8_t*>(uintptr_t(0x200000000));
+
+// DumpThreadStacks: runtime threads answer with their stacks, the dumping thread says so, and a
+// thread that blocks the signal is reported after the wait instead of hanging the dump.
+void stack_dump_check() {
+  check("thread stack dump: threads answer with their stacks, a silent one times out", [] {
+    std::atomic<bool> stop{false};
+    std::atomic<int> masked_ready{0};
+    auto sleeper = [&] { while (!stop) thr::Sleep(1ms); };
+    auto a = thr::Thread::Create({}, sleeper);
+    auto b = thr::Thread::Create({}, sleeper);
+    auto m = thr::Thread::Create({}, [&] {
+      sigset_t prof;
+      sigemptyset(&prof);
+      sigaddset(&prof, SIGPROF);
+      pthread_sigmask(SIG_BLOCK, &prof, nullptr);
+      masked_ready = 1;
+      while (!stop) thr::Sleep(1ms);
+    });
+    if (!a || !b || !m) return Result{false, "thread create failed"};
+    a->set_name("dump-a");
+    b->set_name("dump-b");
+    m->set_name("dump-masked");
+    while (!masked_ready) thr::Sleep(1ms);
+    thr::RegisterThreadForStackDump("dump-main");
+    const auto path = harness::test_dir() / "stack-dump.txt";
+    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd < 0) return Result{false, "cannot open " + path.string()};
+    thr::DumpThreadStacks(fd, 300ms);
+    ::close(fd);
+    stop = true;
+    for (auto* t : {a.get(), b.get(), m.get()}) thr::Wait(t, false, 2000ms);
+    std::string text;
+    if (FILE* f = std::fopen(path.c_str(), "r")) {
+      char buf[4096];
+      size_t n;
+      while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) text.append(buf, n);
+      std::fclose(f);
+    }
+    const auto frames_of = [&](std::string_view name) {
+      const size_t at = text.find(std::string(name) + ":");
+      if (at == std::string::npos) return -1;
+      const std::string row = text.substr(at, text.find('\n', at) - at);
+      int n = 0;
+      for (size_t p = row.find(" 0x"); p != std::string::npos; p = row.find(" 0x", p + 1)) ++n;
+      return n;
+    };
+    const int fa = frames_of("dump-a"), fb = frames_of("dump-b");
+    const bool self = text.find("dump-main: the thread writing this dump") != std::string::npos;
+    const bool silent = text.find("dump-masked: no answer within 300 ms") != std::string::npos;
+    return Result{fa >= 2 && fb >= 2 && self && silent,
+                  std::format("dump-a {} frames, dump-b {} frames, self {}, silent thread {}", fa, fb,
+                              self ? "ok" : "MISSING", silent ? "timed out" : "NOT reported")};
+  });
+}
 
 void chunked_mapping_checks() {
   check("ChunkedMapping: a commit backs once and shows in every view of that offset", [] {
@@ -466,6 +525,7 @@ int main() {
   rex::arch::ExceptionHandler::Uninstall(on_exception, nullptr);
 
   chunked_mapping_checks();
+  stack_dump_check();
 
   // ---- the guest address space exactly as ReXGlue builds it ----
   harness::running("guest memory: 4.5 GiB mapping, 9 aliased views");

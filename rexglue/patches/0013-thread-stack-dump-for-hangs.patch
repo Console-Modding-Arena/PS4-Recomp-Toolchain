@@ -1,0 +1,238 @@
+diff --git a/include/rex/thread.h b/include/rex/thread.h
+--- a/include/rex/thread.h
++++ b/include/rex/thread.h
+@@ -103,6 +103,14 @@
+ void set_current_thread_id(uint32_t id);
+ 
+ // Sets the current thread name.
++// Hang diagnosis: writes the name and call stack (return addresses, innermost first) of every thread
++// the runtime started, and of any thread registered below, to `fd`. Each thread records its own stack
++// when a signal reaches it; one that does not answer within `wait_per_thread` is reported as such.
++// Not for signal handlers: call it from an ordinary thread (a watchdog).
++void DumpThreadStacks(int fd, std::chrono::milliseconds wait_per_thread);
++// Adds the calling thread (one the runtime did not start, such as main) to DumpThreadStacks.
++void RegisterThreadForStackDump(std::string_view name);
++
+ void set_current_thread_name(const std::string_view name);
+ 
+ // Yields the current thread to the scheduler. Maybe.
+diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
+--- a/src/core/threading_posix.cpp
++++ b/src/core/threading_posix.cpp
+@@ -18,6 +18,7 @@
+ #endif
+ 
+ #if REX_PLATFORM_PS4
++#include <rex/platform/freebsd_ucontext.h>  // the interrupted thread's registers, for the stack dump
+ #include <orbis/libkernel.h>
+ // The SDK declares this only under _GNU_SOURCE; libkernel exports it (FreeBSD's spelling).
+ extern "C" int pthread_set_name_np(pthread_t, const char*);
+@@ -34,6 +35,10 @@
+ #include <limits>
+ #include <memory>
+ 
++#include <algorithm>
++#include <cstring>
++
++#include <execinfo.h>
+ #include <pthread.h>
+ #include <semaphore.h>
+ 
+@@ -76,6 +81,157 @@
+ 
+ namespace rex::thread {
+ 
++// ---- thread stack dump (DumpThreadStacks): a registry of live threads, and a signal that makes each
++// one record its own call stack into its slot. The handler takes no lock and allocates nothing.
++namespace {
++constexpr int kStackDumpSignal = SIGPROF;  // unused by the runtime (SIGUSR1/2 are taken on the PS4)
++constexpr int kStackDumpFrames = 24;
++struct StackDumpSlot {
++  std::atomic<bool> used{false};
++  pthread_t thread{};
++  char name[32]{};
++  std::atomic<int> frames{-1};  // -1 until the thread answers
++  void* pc[kStackDumpFrames]{};
++};
++std::array<StackDumpSlot, 256> g_stack_dump;
++std::mutex g_stack_dump_mutex;  // registry changes and dumps; never taken in the handler
++
++StackDumpSlot* StackDumpFind(pthread_t thread) {
++  for (auto& s : g_stack_dump) {
++    if (s.used.load(std::memory_order_acquire) && pthread_equal(s.thread, thread)) return &s;
++  }
++  return nullptr;
++}
++
++void StackDumpRegister(pthread_t thread, std::string_view name) {
++  std::lock_guard lock(g_stack_dump_mutex);
++  StackDumpSlot* s = StackDumpFind(thread);
++  for (auto& free_slot : g_stack_dump) {
++    if (s) break;
++    if (!free_slot.used.load(std::memory_order_relaxed)) s = &free_slot;
++  }
++  if (!s) return;  // shortcut: past 256 live threads the rest are left out of dumps
++  s->thread = thread;
++  const size_t n = std::min(name.size(), sizeof(s->name) - 1);
++  std::memcpy(s->name, name.data(), n);
++  s->name[n] = 0;
++  s->used.store(true, std::memory_order_release);
++}
++
++void StackDumpRename(pthread_t thread, std::string_view name) {
++  std::lock_guard lock(g_stack_dump_mutex);
++  if (StackDumpSlot* s = StackDumpFind(thread)) {
++    const size_t n = std::min(name.size(), sizeof(s->name) - 1);
++    std::memcpy(s->name, name.data(), n);
++    s->name[n] = 0;
++  }
++}
++
++void StackDumpUnregister(pthread_t thread) {
++  std::lock_guard lock(g_stack_dump_mutex);
++  if (StackDumpSlot* s = StackDumpFind(thread)) s->used.store(false, std::memory_order_release);
++}
++
++#if REX_PLATFORM_PS4
++// LLVM libunwind, in the SDK's libunwind.a. Its x86-64 context is these 21 registers in this order.
++extern "C" int __unw_init_local(void* cursor, void* context);
++extern "C" int __unw_step(void* cursor);
++extern "C" int __unw_get_reg(void* cursor, int reg, uint64_t* value);
++constexpr int kUnwRegIp = -1;
++#endif
++
++// The interrupted thread's stack, from the signal context.
++int StackDumpRecord(void* context, void** pc) {
++#if REX_PLATFORM_PS4
++  // A backtrace from here would have to unwind through the PS4's signal frame; start from the
++  // interrupted registers instead.
++  const auto& m = static_cast<const rex::arch::freebsd::Ucontext*>(context)->uc_mcontext;
++  alignas(16) uint64_t regs[21] = {uint64_t(m.mc_rax), uint64_t(m.mc_rbx), uint64_t(m.mc_rcx), uint64_t(m.mc_rdx),
++                                   uint64_t(m.mc_rdi), uint64_t(m.mc_rsi), uint64_t(m.mc_rbp), uint64_t(m.mc_rsp),
++                                   uint64_t(m.mc_r8),  uint64_t(m.mc_r9),  uint64_t(m.mc_r10), uint64_t(m.mc_r11),
++                                   uint64_t(m.mc_r12), uint64_t(m.mc_r13), uint64_t(m.mc_r14), uint64_t(m.mc_r15),
++                                   uint64_t(m.mc_rip), uint64_t(m.mc_rflags), uint64_t(m.mc_cs), 0, 0};
++  alignas(16) uint64_t cursor[64];
++  pc[0] = reinterpret_cast<void*>(m.mc_rip);
++  if (__unw_init_local(cursor, regs) != 0) return 1;
++  int n = 0;
++  do {
++    uint64_t ip = 0;
++    if (__unw_get_reg(cursor, kUnwRegIp, &ip) != 0 || ip == 0) break;
++    pc[n++] = reinterpret_cast<void*>(ip);
++  } while (n < kStackDumpFrames && __unw_step(cursor) > 0);
++  return n > 0 ? n : 1;
++#else
++  (void)context;
++  return backtrace(pc, kStackDumpFrames);  // glibc and macOS unwind through the signal frame
++#endif
++}
++
++void StackDumpHandler(int, siginfo_t*, void* context) {
++  if (StackDumpSlot* s = StackDumpFind(pthread_self())) {
++    s->frames.store(StackDumpRecord(context, s->pc), std::memory_order_release);
++  }
++}
++
++void StackDumpWrite(int fd, const char* text, size_t length) {
++  while (length > 0) {
++    const ssize_t w = write(fd, text, length);
++    if (w <= 0) return;
++    text += w;
++    length -= size_t(w);
++  }
++}
++}  // namespace
++
++void RegisterThreadForStackDump(std::string_view name) { StackDumpRegister(pthread_self(), name); }
++
++void DumpThreadStacks(int fd, std::chrono::milliseconds wait_per_thread) {
++  std::lock_guard lock(g_stack_dump_mutex);
++  static bool installed = false;
++  if (!installed) {
++    struct sigaction action {};
++    action.sa_sigaction = StackDumpHandler;
++    action.sa_flags = SA_SIGINFO | SA_RESTART;
++    sigemptyset(&action.sa_mask);
++    installed = sigaction(kStackDumpSignal, &action, nullptr) == 0;
++  }
++  char line[512];
++  int threads = 0;
++  for (const auto& s : g_stack_dump) threads += s.used.load(std::memory_order_acquire);
++  StackDumpWrite(fd, line, size_t(snprintf(line, sizeof(line), "%d threads%s\n", threads,
++                                           installed ? "" : " (the dump signal could not be installed)")));
++  for (auto& s : g_stack_dump) {
++    if (!s.used.load(std::memory_order_acquire)) continue;
++    if (pthread_equal(s.thread, pthread_self())) {
++      StackDumpWrite(fd, line, size_t(snprintf(line, sizeof(line), "%s: the thread writing this dump\n", s.name)));
++      continue;
++    }
++    s.frames.store(-1, std::memory_order_release);
++    const int rc = installed ? pthread_kill(s.thread, kStackDumpSignal) : -1;
++    if (rc != 0) {
++      StackDumpWrite(fd, line, size_t(snprintf(line, sizeof(line), "%s: signal not delivered (%d)\n", s.name, rc)));
++      continue;
++    }
++    const auto deadline = std::chrono::steady_clock::now() + wait_per_thread;
++    while (s.frames.load(std::memory_order_acquire) < 0 && std::chrono::steady_clock::now() < deadline) {
++      const timespec ms{0, 1000000};
++      nanosleep(&ms, nullptr);
++    }
++    const int frames = s.frames.load(std::memory_order_acquire);
++    if (frames < 0) {
++      StackDumpWrite(fd, line, size_t(snprintf(line, sizeof(line), "%s: no answer within %lld ms\n", s.name,
++                                               static_cast<long long>(wait_per_thread.count()))));
++      continue;
++    }
++    int at = snprintf(line, sizeof(line), "%s:", s.name);
++    for (int i = 0; i < frames && at < int(sizeof(line)) - 24; ++i) {
++      at += snprintf(line + at, sizeof(line) - size_t(at), " %p", s.pc[i]);
++    }
++    at += snprintf(line + at, sizeof(line) - size_t(at), "\n");
++    StackDumpWrite(fd, line, size_t(std::min(at, int(sizeof(line)) - 1)));
++  }
++}
++
+ #if REX_PLATFORM_ANDROID
+ // May be null if no dynamically loaded functions are required.
+ static void* android_libc_;
+@@ -758,6 +914,7 @@
+ #else
+       pthread_setname_np(thread_, std::string(name).c_str());
+ #endif
++      StackDumpRename(thread_, name);
+ #if REX_THREAD_STORES_NAME
+       SetStoredName(name);
+ #endif
+@@ -1002,6 +1159,7 @@
+       cond_.notify_all();
+     }
+     if (is_current_thread) {
++      StackDumpUnregister(pthread_self());
+       pthread_exit(reinterpret_cast<void*>(exit_code));
+     } else {
+ #if REX_PLATFORM_ANDROID
+@@ -1438,6 +1596,7 @@
+ 
+   current_thread_ = thread;
+   current_thread_condition_ = &thread->handle_;
++  StackDumpRegister(pthread_self(), "");
+   {
+     std::unique_lock<std::mutex> lock(thread->handle_.state_mutex_);
+     thread->handle_.state_ = create_suspended ? State::kSuspended : State::kRunning;
+@@ -1472,6 +1631,7 @@
+     thread->handle_.cond_.notify_all();
+   }
+ 
++  StackDumpUnregister(pthread_self());
+   current_thread_ = nullptr;
+   current_thread_condition_ = nullptr;
+   return nullptr;
+@@ -1530,6 +1690,7 @@
+ }
+ 
+ void set_current_thread_name(const std::string_view name) {
++  StackDumpRename(pthread_self(), name);
+ #if defined(__APPLE__)
+   pthread_setname_np(std::string(name).c_str());
+ #elif REX_PLATFORM_PS4
