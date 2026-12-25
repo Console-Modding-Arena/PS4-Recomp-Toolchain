@@ -5,6 +5,7 @@
 //
 // Order: safe first; the guest memory layout and fault handling last, each announced, so a crash
 // shows where it happened. INFO lines are facts to learn; PASS/FAIL lines are requirements.
+#include <array>
 #include <atomic>
 #include <csignal>
 #include <chrono>
@@ -325,6 +326,19 @@ void chunked_mapping_checks() {
   });
 }
 
+// A game-sized static TLS block: WWE's eboot has 69 KiB of TLS, 64 KiB of it one buffer, and its
+// 16th thread failed with EAGAIN on the PS4. The thread-limit probes touch it so it is kept.
+thread_local std::array<char, 64 * 1024> t_big_tls;
+
+// Writes one byte per 4 KiB page across `bytes` of this thread's stack; true if all read back.
+[[gnu::noinline]] bool touch_stack(size_t bytes) {
+  auto* p = static_cast<volatile char*>(__builtin_alloca(bytes));
+  for (size_t i = 0; i < bytes; i += 4096) p[i] = char(i >> 12);
+  for (size_t i = 0; i < bytes; i += 4096)
+    if (p[i] != char(i >> 12)) return false;
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -383,6 +397,31 @@ int main() {
     for (auto& t : ts) thr::Wait(t.get(), false, 5000ms);
     bool ok = ts.size() == 64 && ran == 64 && name == "rt-63";
     return Result{ok, std::format("created {}, ran {}, last name '{}'", ts.size(), int(ran), name)};
+  });
+  // Guest threads get 16 MiB host stacks. The PS4's pthread_create ran out of room for them after
+  // about 15 (EAGAIN with memory to spare), so the PS4 allocates these stacks itself (0017).
+  check("threads: 32 at once with 16 MiB stacks, 12 MiB used, 3 rounds", [] {
+    thr::Thread::CreationParameters p;
+    p.stack_size = 16 * 1024 * 1024;
+    int created = 0, ran_total = 0;
+    for (int round = 0; round < 3; ++round) {
+      std::atomic<int> ran{0};
+      std::vector<std::unique_ptr<thr::Thread>> ts;
+      for (int i = 0; i < 32; ++i) {
+        auto t = thr::Thread::Create(p, [&] {
+          if (touch_stack(12 * 1024 * 1024)) ran++;
+          thr::Sleep(20ms);
+        });
+        if (!t) break;
+        ts.push_back(std::move(t));
+      }
+      for (auto& t : ts) thr::Wait(t.get(), false, 10000ms);
+      created += int(ts.size());
+      ran_total += ran;
+      if (ts.size() != 32 || ran != 32) break;
+    }
+    const bool ok = created == 96 && ran_total == 96;
+    return Result{ok, std::format("created {}, ran {} of 96", created, ran_total)};
   });
   check("thread priority set and read back", [] {
     std::atomic<bool> stop{false};
@@ -607,20 +646,25 @@ int main() {
 
   // Last: it creates threads until the system refuses, and the checks after it on the PS4 could
   // then not create one ("create failed" on every rex::thread::Thread check, 2026-12-25).
-  {
+  for (const size_t stack : {size_t(256 * 1024), size_t(16 * 1024 * 1024)}) {
     std::atomic<bool> stop{false};
     std::vector<std::unique_ptr<thr::Thread>> ts;
     thr::Thread::CreationParameters p;
-    p.stack_size = 256 * 1024;
+    p.stack_size = stack;
     while (ts.size() < 512) {
-      auto t = thr::Thread::Create(p, [&] { while (!stop) thr::Sleep(5ms); });
+      auto t = thr::Thread::Create(p, [&] {
+        t_big_tls[t_big_tls.size() - 1] = 1;
+        while (!stop) thr::Sleep(5ms);
+      });
       if (!t) break;
       ts.push_back(std::move(t));
     }
     stop = true;
     for (auto& t : ts) thr::Wait(t.get(), false, 5000ms);
-    info("thread limit", std::format("{} threads alive at once (stopped trying at 512)", ts.size()));
-    ts.clear();
+    info(std::format("thread limit, {} KiB stacks, 64 KiB TLS", stack / 1024),
+         std::format("{} threads alive at once (stopped trying at 512)", ts.size()));
+  }
+  {
     auto after = thr::Thread::Create({}, [] {});
     if (after) thr::Wait(after.get(), false, 2000ms);
     info("thread create after the limit probe", after ? "ok" : "FAILED (threads are released late or not at all)");
