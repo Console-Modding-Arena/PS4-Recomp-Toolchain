@@ -37,6 +37,7 @@
 #include <vector>
 
 #include <unistd.h>
+#include <unwind.h>
 
 #include "../common/harness.h"
 
@@ -59,6 +60,31 @@ std::expected<int, std::string> parse_positive(std::string_view s) {
 [[noreturn]] void throw_deep(int depth) {
   if (depth == 0) throw std::runtime_error("from depth 0");
   throw_deep(depth - 1);
+}
+
+// ---- unwinding, step by step: a throw crashed the PS4 once, and these say which step fails ----
+#if defined(__ORBIS__)
+// The SDK's libunwind finds unwind info through these, from the SDK's linker script.
+extern "C" const unsigned char __eh_frame_hdr_start[], __eh_frame_hdr_end[];
+struct EhBases {
+  void *tbase, *dbase, *func;
+};
+extern "C" const void* _Unwind_Find_FDE(const void* pc, EhBases* bases);
+#endif
+
+_Unwind_Reason_Code count_frame(_Unwind_Context*, void* n) {
+  ++*static_cast<int*>(n);
+  return _URC_NO_REASON;
+}
+[[gnu::noinline]] int walk_stack(int depth) {
+  if (depth > 0) {
+    const int r = walk_stack(depth - 1);
+    asm volatile("" ::: "memory");  // work after the call: not a tail call, so the frame stays
+    return r;
+  }
+  int frames = 0;
+  _Unwind_Backtrace(count_frame, &frames);
+  return frames;
 }
 
 thread_local int t_value = 0;
@@ -159,6 +185,40 @@ int main() {
     return Result{ok, std::format("main={} other={}", t_value, other)};
   });
 
+#if defined(__ORBIS__)
+  {
+    const unsigned char* h = __eh_frame_hdr_start;
+    const long size = __eh_frame_hdr_end - __eh_frame_hdr_start;
+    uint32_t fdes = 0;
+    if (size >= 12) std::memcpy(&fdes, h + 8, 4);  // fde_count, when fde_count_enc is udata4 (0x03)
+    info("unwind table", std::format("eh_frame_hdr {} bytes: version {} enc {:#04x} {:#04x} {:#04x}, {} entries",
+                                     size, size > 0 ? h[0] : -1, size > 1 ? h[1] : 0, size > 2 ? h[2] : 0,
+                                     size > 3 ? h[3] : 0, fdes));
+  }
+  harness::running("unwind: look up one function's entry (a crash here: the table is unreadable)");
+  check("unwind: find this function's entry", [] {
+    EhBases bases{};
+    const void* fde = _Unwind_Find_FDE(reinterpret_cast<const void*>(&walk_stack), &bases);
+    return Result{fde != nullptr, std::format("entry {} for walk_stack, function start {}",
+                                              fde ? "found" : "NOT found", bases.func)};
+  });
+#endif
+  harness::running("unwind: walk the stack without throwing");
+  check("unwind: walk the stack", [] {
+    const int frames = walk_stack(8);
+    return Result{frames >= 10, std::format("{} frames (8 nested calls under main)", frames)};
+  });
+  harness::running("exceptions: throw and catch in one frame");
+  check("exceptions: one frame", [] {
+    std::string what;
+    try {
+      throw std::runtime_error("here");
+    } catch (const std::runtime_error& e) {
+      what = e.what();
+    }
+    return Result{what == "here", what == "here" ? "thrown and caught" : "wrong what(): " + what};
+  });
+  harness::running("exceptions: 16 frames deep");
   check("exceptions", [] {
     std::string what;
     try {

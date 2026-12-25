@@ -1,0 +1,90 @@
+diff --git a/include/rex/platform/freebsd_ucontext.h b/include/rex/platform/freebsd_ucontext.h
+--- a/include/rex/platform/freebsd_ucontext.h
++++ b/include/rex/platform/freebsd_ucontext.h
+@@ -1,13 +1,17 @@
+ /**
+- * The FreeBSD amd64 ucontext layout, which the PS4 kernel (FreeBSD-derived) uses for signal
+- * handlers and for libkernel's getcontext/makecontext/swapcontext, while the OpenOrbis SDK's musl
+- * headers declare Linux's. Plain layout, no platform headers, so a real FreeBSD build can check it
+- * field by field against the system's own ucontext_t (PS4-Recomp-Toolchain tests/platform).
+- * Used by the PS4 signal-context bridge and the PS4 fiber backend.
++ * The kernel's amd64 ucontext layout, for signal handlers and for libkernel's
++ * getcontext/setcontext/swapcontext, while the OpenOrbis SDK's musl headers declare Linux's. Plain
++ * layout, no platform headers. Used by the PS4 signal-context bridge and the PS4 fiber backend.
+  *
+- * Source: FreeBSD sys/x86/include/ucontext.h (amd64 __mcontext), sys/sys/_ucontext.h,
+- * sys/sys/signal.h (sigaltstack).
++ * Two layouts. Stock FreeBSD, which a real FreeBSD build checks field by field against the
++ * system's own ucontext_t (PS4-Recomp-Toolchain tests/platform). And the PS4's (__ORBIS__): the
++ * same registers, but 48 bytes after uc_sigmask, four more words before mc_fpstate, a larger
++ * mc_fpstate, 0x500 bytes in all. A PS4 fault handler that read the stock layout took r13 for rip.
+  *
++ * Sources: FreeBSD sys/x86/include/ucontext.h (amd64 __mcontext), sys/sys/_ucontext.h,
++ * sys/sys/signal.h (sigaltstack); for the PS4, shadPS4's
++ * src/core/libraries/kernel/threads/exception.h (Ucontext, Mcontext, sizeof == 0x500).
++ *
+  * SPDX-License-Identifier: BSD-3-Clause
+  */
+ #pragma once
+@@ -29,9 +33,16 @@
+   int64_t mc_err;
+   int64_t mc_rip, mc_cs, mc_rflags, mc_rsp, mc_ss;
+   long mc_len, mc_fpformat, mc_ownedfp;
++#if defined(__ORBIS__)
++  int64_t mc_lbrfrom, mc_lbrto, mc_aux1, mc_aux2;
++  alignas(16) long mc_fpstate[104];  // FXSAVE area first: XMM0 at byte 160
++  int64_t mc_fsbase, mc_gsbase;
++  long mc_spare[6];
++#else
+   alignas(16) long mc_fpstate[64];  // FXSAVE area: XMM0 at byte 160
+   int64_t mc_fsbase, mc_gsbase, mc_xfpustate, mc_xfpustate_len;
+   long mc_spare[4];
++#endif
+ };
+ 
+ struct Stack {  // struct sigaltstack / stack_t
+@@ -42,11 +53,17 @@
+ 
+ struct Ucontext {
+   uint32_t uc_sigmask[4];  // sigset_t: 128 bits
++#if defined(__ORBIS__)
++  int uc_sony_pad[12];
++#endif
+   Mcontext uc_mcontext;
+   Ucontext* uc_link;
+   Stack uc_stack;
+   int uc_flags;
+   int uc_spare[4];
++#if defined(__ORBIS__)
++  int uc_sony_tail[3];
++#endif
+ };
+ 
+ static_assert(offsetof(Mcontext, mc_rdi) == 8);
+@@ -57,6 +74,18 @@
+ static_assert(offsetof(Mcontext, mc_rip) == 160);
+ static_assert(offsetof(Mcontext, mc_rflags) == 176);
+ static_assert(offsetof(Mcontext, mc_rsp) == 184);
++#if defined(__ORBIS__)
++static_assert(offsetof(Mcontext, mc_lbrfrom) == 224);
++static_assert(offsetof(Mcontext, mc_fpstate) == 256);
++static_assert(offsetof(Mcontext, mc_fsbase) == 1088);
++static_assert(sizeof(Mcontext) == 1152);
++static_assert(offsetof(Ucontext, uc_mcontext) == 64);
++static_assert(offsetof(Ucontext, uc_mcontext) + offsetof(Mcontext, mc_rip) == 224);
++static_assert(offsetof(Ucontext, uc_link) == 1216);
++static_assert(offsetof(Ucontext, uc_stack) == 1224);
++static_assert(offsetof(Ucontext, uc_flags) == 1248);
++static_assert(sizeof(Ucontext) == 0x500);
++#else
+ static_assert(offsetof(Mcontext, mc_fpstate) == 224);
+ static_assert(sizeof(Mcontext) == 800);
+ static_assert(offsetof(Ucontext, uc_mcontext) == 16);
+@@ -64,6 +93,7 @@
+ static_assert(offsetof(Ucontext, uc_stack) == 824);
+ static_assert(offsetof(Ucontext, uc_flags) == 848);
+ static_assert(sizeof(Ucontext) == 880);
++#endif
+ 
+ // makecontext(uc, fn, 0) for a context getcontext filled, written out: on the PS4 only Sony's libc
+ // exports makecontext (libkernel has getcontext, setcontext and swapcontext), and linking that libc

@@ -99,11 +99,41 @@ void resume_at(void* ctx, uintptr_t rip, long rax) {
 struct FaultSeen {
   std::atomic<int> signo{0};
   std::atomic<uintptr_t> rip{0}, rdi{0}, ctx_addr{0}, info_addr{0};
+  // Where rip was found when the named field did not hold it: -2 the named field did, -1 nowhere.
+  std::atomic<long> rip_offset{-2};
 } g_fault;
+
+#if !PLATFORM_LINUX_CONTEXT
+constexpr long kRipOffset = offsetof(bsd::Ucontext, uc_mcontext) + offsetof(bsd::Mcontext, mc_rip);
+
+// The kernel's layout is checked here, not trusted: find the probe's address among the context's
+// words, so a wrong layout is reported with the right offset and survived instead of killing the app.
+bool resume_by_search(void* ctx) {
+  auto* w = static_cast<uintptr_t*>(ctx);
+  const auto probe = reinterpret_cast<uintptr_t>(&ps4r_fault_probe);
+  for (size_t i = 0; i < sizeof(bsd::Ucontext) / 8; ++i) {
+    if (w[i] != probe || i < offsetof(bsd::Mcontext, mc_rip) / 8) continue;
+    g_fault.rip_offset = long(i * 8);
+    const size_t mc = i - offsetof(bsd::Mcontext, mc_rip) / 8;  // registers keep their order
+    w[i] = reinterpret_cast<uintptr_t>(ps4r_fault_resume);
+    w[mc + offsetof(bsd::Mcontext, mc_rax) / 8] = uintptr_t(kMagic);
+    return true;
+  }
+  g_fault.rip_offset = -1;
+  return false;
+}
+#endif
 
 void on_fault(int sig, siginfo_t* si, void* ctx) {
   Regs r = read_regs(ctx);
   if (r.rip != reinterpret_cast<uintptr_t>(&ps4r_fault_probe)) {
+#if !PLATFORM_LINUX_CONTEXT
+    if (resume_by_search(ctx)) {
+      g_fault.signo = sig;
+      g_fault.info_addr = reinterpret_cast<uintptr_t>(si->si_addr);
+      return;
+    }
+#endif
     // Not our probe (or the context is read wrong): let the default action report it.
     signal(sig, SIG_DFL);
     return;
@@ -118,8 +148,16 @@ void on_fault(int sig, siginfo_t* si, void* ctx) {
 
 Result fault_once(volatile int* page) {
   g_fault.signo = 0;
+  g_fault.rip_offset = -2;
   long ret = ps4r_fault_probe(page);
   const auto want = reinterpret_cast<uintptr_t>(page);
+#if !PLATFORM_LINUX_CONTEXT
+  if (g_fault.rip_offset != -2)
+    return {false, std::format("rip is at context byte {}, this layout says {}: the ucontext layout is wrong "
+                               "(signal {}, si_addr {}, resumed rax={:#x})",
+                               long(g_fault.rip_offset), kRipOffset, int(g_fault.signo),
+                               g_fault.info_addr == want ? "ok" : "WRONG", ret)};
+#endif
   bool ok = ret == kMagic && g_fault.rdi == want && g_fault.info_addr == want && g_fault.ctx_addr == want;
   return {ok, std::format("signal {} rip=probe rdi {} si_addr {} context addr {} resumed rax={:#x}",
                           int(g_fault.signo), g_fault.rdi == want ? "ok" : "WRONG",
@@ -252,12 +290,17 @@ int main() {
     sigaction(SIGUSR1, &s, nullptr);
     pthread_kill(pthread_self(), SIGUSR1);
     timespec deadline{};
-    clock_gettime(CLOCK_REALTIME, &deadline);
+    const int clock_rc = clock_gettime(CLOCK_REALTIME, &deadline);
     deadline.tv_sec += 2;
     int rc = sem_timedwait(&g_sem, &deadline);
     int err = rc ? errno : 0;
+    // errno 22 (EINVAL) on the PS4 once: say what it was given, and whether the post landed at all.
+    const int posted = rc ? sem_trywait(&g_sem) : 0;
     sem_destroy(&g_sem);
-    return Result{rc == 0, rc == 0 ? "posted and received" : std::format("sem_timedwait errno {}", err)};
+    return Result{rc == 0, rc == 0 ? "posted and received"
+                                   : std::format("sem_timedwait errno {} (clock_gettime rc {}, deadline {}.{:09}"
+                                                 ", sem_trywait afterwards rc {})",
+                                                 err, clock_rc, long(deadline.tv_sec), long(deadline.tv_nsec), posted)};
   });
 
   check("thread_local destructors run at thread exit", [] {
