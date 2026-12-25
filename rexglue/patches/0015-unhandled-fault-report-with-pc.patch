@@ -1,0 +1,68 @@
+diff --git a/include/rex/system/mmio_handler.h b/include/rex/system/mmio_handler.h
+--- a/include/rex/system/mmio_handler.h
++++ b/include/rex/system/mmio_handler.h
+@@ -58,6 +58,8 @@
+                                               AccessViolationCallback access_violation_callback,
+                                               void* access_violation_callback_context);
+   static MMIOHandler* global_handler();
++  // The host pc of the fault this thread is handling, for the access violation callback's report.
++  static uint64_t fault_pc();
+ 
+   bool RegisterRange(uint32_t virtual_address, uint32_t mask, uint32_t size, void* context,
+                      MMIOReadCallback read_callback, MMIOWriteCallback write_callback);
+diff --git a/src/system/mmio_handler.cpp b/src/system/mmio_handler.cpp
+--- a/src/system/mmio_handler.cpp
++++ b/src/system/mmio_handler.cpp
+@@ -26,6 +26,11 @@
+ namespace rex::runtime {
+ 
+ MMIOHandler* MMIOHandler::global_handler_ = nullptr;
++
++namespace {
++thread_local uint64_t t_fault_pc = 0;
++}
++uint64_t MMIOHandler::fault_pc() { return t_fault_pc; }
+ 
+ MMIOHandler* MMIOHandler::global_handler() {
+   return global_handler_;
+@@ -417,6 +422,7 @@
+     // The address is not found within any range, so either a write watch or an
+     // actual access violation.
+     if (access_violation_callback_) {
++      t_fault_pc = ex->pc();
+       return access_violation_callback_(std::move(lock), access_violation_callback_context_,
+                                         fault_host_address, is_write);
+     }
+diff --git a/src/system/xmemory.cpp b/src/system/xmemory.cpp
+--- a/src/system/xmemory.cpp
++++ b/src/system/xmemory.cpp
+@@ -10,6 +10,7 @@
+  */
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cstring>
+ #include <utility>
+ 
+@@ -551,10 +552,17 @@
+   uint32_t virtual_address = HostToGuestVirtual(host_address);
+   BaseHeap* heap = LookupHeap(virtual_address);
+   if (!heap || heap->heap_type() != memory::HeapType::kGuestPhysical) {
+-    REXSYS_ERROR(
+-        "Unhandled guest access violation: {} of guest 0x{:08X} (host 0x{:016X}) on thread 0x{:X}",
+-        is_write ? "write" : "read", virtual_address, reinterpret_cast<uintptr_t>(host_address),
+-        rex::thread::current_thread_id());
++    // A fault that is retried can repeat without end: the first ten, then every 10000th, so the log
++    // keeps what led to it.
++    static std::atomic<uint64_t> unhandled{0};
++    const uint64_t n = unhandled.fetch_add(1, std::memory_order_relaxed) + 1;
++    if (n <= 10 || n % 10000 == 0) {
++      REXSYS_ERROR(
++          "Unhandled guest access violation #{}: {} of guest 0x{:08X} (host 0x{:016X}) on thread 0x{:X}, "
++          "host pc 0x{:X}",
++          n, is_write ? "write" : "read", virtual_address, reinterpret_cast<uintptr_t>(host_address),
++          rex::thread::current_thread_id(), runtime::MMIOHandler::fault_pc());
++    }
+     return false;
+   }
+ 
