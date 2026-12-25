@@ -1,0 +1,337 @@
+diff --git a/include/rex/memory/chunked_mapping.h b/include/rex/memory/chunked_mapping.h
+new file mode 100644
+--- /dev/null
++++ b/include/rex/memory/chunked_mapping.h
+@@ -0,0 +1,162 @@
++// SPDX-License-Identifier: MIT
++// A file mapping without a file, for hosts that have no shm_open (the PS4).
++//
++// The guest address space is one 4.5 GiB "file" seen through 9 views, several of which show the same
++// file offsets (src/system/xmemory.cpp, map_info). Here a view only reserves address space. The first
++// commit that touches a chunk of the file backs it with memory and maps that memory at the chunk's
++// offset in EVERY view that shows it, so the views alias the way views of one file do. Backing is
++// kept until the mapping is destroyed: a decommit is only a protection change, as with a real file.
++//
++// Platform-free: the backend does the allocating and mapping, so the bookkeeping runs on any host
++// with a fake backend (tests/runtime in PS4-Recomp-Toolchain).
++#pragma once
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <functional>
++#include <mutex>
++#include <optional>
++#include <vector>
++
++namespace rex::memory {
++
++class ChunkedMapping {
++ public:
++  static constexpr size_t kChunk = 64 * 1024;
++  static constexpr uint64_t kUnbacked = ~uint64_t(0);
++
++  struct Backend {
++    // Backing for `size` bytes, kChunk aligned, into *backing. False: none left.
++    std::function<bool(size_t size, uint64_t* backing)> allocate;
++    // Maps backing [backing, backing + size) read-write at `address`, replacing the reservation.
++    std::function<bool(uint8_t* address, size_t size, uint64_t backing)> map;
++    std::function<void(uint64_t backing, size_t size)> release;
++    // Clears newly backed memory, mapped at `address` (nobody documents whether fresh backing
++    // is zeroed, and committed guest memory must read as zero).
++    std::function<void(uint8_t* address, size_t size)> zero;
++  };
++
++  ChunkedMapping(size_t size, Backend backend)
++      : backend_(std::move(backend)), chunks_((size + kChunk - 1) / kChunk, kUnbacked) {}
++
++  ~ChunkedMapping() {
++    for (const auto& b : blocks_) backend_.release(b.backing, b.size);
++  }
++
++  ChunkedMapping(const ChunkedMapping&) = delete;
++  ChunkedMapping& operator=(const ChunkedMapping&) = delete;
++
++  // Records a view the caller has reserved, and maps into it whatever is backed already.
++  // False: not chunk aligned, past the end of the file, or a chunk failed to map.
++  bool AddView(uint8_t* address, size_t length, size_t offset) {
++    if (length == 0 || reinterpret_cast<uintptr_t>(address) % kChunk || length % kChunk ||
++        offset % kChunk || offset / kChunk + length / kChunk > chunks_.size()) {
++      return false;
++    }
++    std::lock_guard lock(mutex_);
++    views_.push_back({address, length, offset});
++    bool ok = true;
++    for (size_t c = offset / kChunk; c < (offset + length) / kChunk; ++c) {
++      if (chunks_[c] != kUnbacked) {
++        ok &= backend_.map(address + (c * kChunk - offset), kChunk, chunks_[c]);
++      }
++    }
++    return ok;
++  }
++
++  // Forgets the view starting at `address`. The caller unmaps it.
++  void RemoveView(uint8_t* address) {
++    std::lock_guard lock(mutex_);
++    std::erase_if(views_, [&](const View& v) { return v.address == address; });
++  }
++
++  // Backs every chunk that [address, address + length) touches in any view.
++  // nullopt: the range touches no view (not this mapping's memory).
++  // false: out of backing, or a map failed; chunks backed before the failure stay backed.
++  std::optional<bool> Back(uint8_t* address, size_t length) {
++    std::lock_guard lock(mutex_);
++    bool touched = false;
++    for (const View& v : views_) {
++      uint8_t* lo = std::max(address, v.address);
++      uint8_t* hi = std::min(address + std::max<size_t>(length, 1), v.address + v.length);
++      if (lo >= hi) continue;
++      touched = true;
++      if (length == 0) continue;
++      const size_t first = (v.offset + size_t(lo - v.address)) / kChunk;
++      const size_t last = (v.offset + size_t(hi - v.address) - 1) / kChunk;
++      for (size_t c = first; c <= last;) {
++        if (chunks_[c] != kUnbacked) {
++          ++c;
++          continue;
++        }
++        size_t end = c;
++        while (end <= last && chunks_[end] == kUnbacked) ++end;
++        if (!BackRun(c, end, v)) return false;
++        c = end;
++      }
++    }
++    if (!touched) return std::nullopt;
++    return true;
++  }
++
++  // Number of chunks with backing (tests).
++  size_t backed_chunks() const {
++    std::lock_guard lock(mutex_);
++    return size_t(std::count_if(chunks_.begin(), chunks_.end(), [](uint64_t b) { return b != kUnbacked; }));
++  }
++
++ private:
++  struct View {
++    uint8_t* address;
++    size_t length;
++    size_t offset;
++  };
++  struct Block {
++    uint64_t backing;
++    size_t size;
++  };
++
++  // Chunks [first, end), all shown by view `v`: one block if the backend has it in one piece, else
++  // one per chunk. Each block is zeroed through `v` once it is mapped.
++  bool BackRun(size_t first, size_t end, const View& v) {
++    uint64_t backing = 0;
++    if (backend_.allocate((end - first) * kChunk, &backing)) {
++      blocks_.push_back({backing, (end - first) * kChunk});
++      for (size_t c = first; c < end; ++c) chunks_[c] = backing + (c - first) * kChunk;
++      if (!MapEverywhere(first, end)) return false;
++      backend_.zero(v.address + (first * kChunk - v.offset), (end - first) * kChunk);
++      return true;
++    }
++    if (end - first == 1) return false;
++    for (size_t c = first; c < end; ++c) {
++      if (!BackRun(c, c + 1, v)) return false;
++    }
++    return true;
++  }
++
++  // Maps chunks [first, end) at their place in every view that shows them, merging chunks whose
++  // backing is contiguous into one map call.
++  bool MapEverywhere(size_t first, size_t end) {
++    bool ok = true;
++    for (const View& v : views_) {
++      const size_t lo = std::max(first, v.offset / kChunk);
++      const size_t hi = std::min(end, (v.offset + v.length) / kChunk);
++      for (size_t c = lo; c < hi;) {
++        size_t run = c + 1;
++        while (run < hi && chunks_[run] == chunks_[c] + (run - c) * kChunk) ++run;
++        ok &= backend_.map(v.address + (c * kChunk - v.offset), (run - c) * kChunk, chunks_[c]);
++        c = run;
++      }
++    }
++    return ok;
++  }
++
++  Backend backend_;
++  std::vector<uint64_t> chunks_;  // backing of each chunk, or kUnbacked
++  std::vector<View> views_;
++  std::vector<Block> blocks_;
++  mutable std::mutex mutex_;
++};
++
++}  // namespace rex::memory
+diff --git a/src/core/memory_posix.cpp b/src/core/memory_posix.cpp
+--- a/src/core/memory_posix.cpp
++++ b/src/core/memory_posix.cpp
+@@ -46,7 +46,14 @@
+ #endif
+ 
+ #if REX_PLATFORM_PS4
++#include <atomic>
++#include <memory>
++#include <mutex>
++#include <vector>
++
+ #include <orbis/libkernel.h>
++
++#include <rex/memory/chunked_mapping.h>
+ #endif
+ 
+ #if REX_PLATFORM_ANDROID
+@@ -240,7 +247,60 @@
+ 
+ }  // namespace
+ #endif  // REX_PLATFORM_LINUX
++
++#if REX_PLATFORM_PS4
++namespace {
++// The PS4 has no shm_open: a file mapping is a ChunkedMapping on direct memory, and its handle is
++// the index of its slot here.
++std::mutex g_mappings_mutex;
++std::vector<std::unique_ptr<ChunkedMapping>> g_mappings;
++
++ChunkedMapping* MappingFor(FileMappingHandle handle) {
++  std::lock_guard lock(g_mappings_mutex);
++  return handle >= 0 && size_t(handle) < g_mappings.size() ? g_mappings[size_t(handle)].get() : nullptr;
++}
++
++ChunkedMapping::Backend DirectMemoryBackend() {
++  return {
++      [](size_t size, uint64_t* backing) {
++        off_t phys = 0;
++        const int32_t rc = sceKernelAllocateDirectMemory(0, off_t(sceKernelGetDirectMemorySize()), size,
++                                                         ChunkedMapping::kChunk, ORBIS_KERNEL_WB_ONION, &phys);
++        *backing = uint64_t(phys);
++        return rc == 0;
++      },
++      [](uint8_t* address, size_t size, uint64_t backing) {
++        void* at = address;
++        return sceKernelMapDirectMemory(&at, size, ORBIS_KERNEL_PROT_CPU_RW, MAP_FIXED, off_t(backing),
++                                        ChunkedMapping::kChunk) == 0 &&
++               at == address;
++      },
++      [](uint64_t backing, size_t size) { sceKernelReleaseDirectMemory(off_t(backing), size); },
++      [](uint8_t* address, size_t size) { std::memset(address, 0, size); },
++  };
++}
+ 
++// Backs [address, address + length) if it lies in a guest file view. nullopt: not in any view.
++std::optional<bool> BackFileViews(void* address, size_t length) {
++  std::lock_guard lock(g_mappings_mutex);
++  for (auto& m : g_mappings) {
++    if (!m) continue;
++    if (auto r = m->Back(static_cast<uint8_t*>(address), length)) {
++      if (!*r) {
++        static std::atomic<bool> told{false};
++        if (!told.exchange(true)) {
++          REXSYS_ERROR("Guest memory: no direct memory left to back 0x{:X} bytes at {} ({} MiB backed)",
++                       length, address, m->backed_chunks() * ChunkedMapping::kChunk / (1024 * 1024));
++        }
++      }
++      return r;
++    }
++  }
++  return std::nullopt;
++}
++}  // namespace
++#endif  // REX_PLATFORM_PS4
++
+ void* AllocFixed(void* base_address, size_t length, AllocationType allocation_type,
+                  PageAccess access) {
+   // Emulates Windows VirtualAlloc behavior:
+@@ -273,6 +333,11 @@
+     if ((address % host_page) != 0 || (length % host_page) != 0) {
+       return nullptr;
+     }
++#if REX_PLATFORM_PS4
++    if (BackFileViews(base_address, length) == false) {
++      return nullptr;
++    }
++#endif
+     if (mprotect(base_address, length, static_cast<int>(prot_requested)) == 0) {
+       return base_address;
+     }
+@@ -280,6 +345,14 @@
+   }
+ #endif
+ 
++#if REX_PLATFORM_PS4
++  // A guest file view is reserved already; an anonymous MAP_FIXED here would replace it.
++  if (base_address != nullptr && allocation_type == AllocationType::kReserve &&
++      BackFileViews(base_address, 0)) {
++    return base_address;
++  }
++#endif
++
+   int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+ #if REX_PLATFORM_MAC
+   if (access == PageAccess::kExecuteReadWrite || access == PageAccess::kExecuteReadOnly) {
+@@ -452,7 +525,11 @@
+ 
+ FileMappingHandle CreateFileMappingHandle(const std::filesystem::path& path, size_t length,
+                                           PageAccess access, bool commit) {
+-#if REX_PLATFORM_ANDROID
++#if REX_PLATFORM_PS4
++  std::lock_guard lock(g_mappings_mutex);
++  g_mappings.push_back(std::make_unique<ChunkedMapping>(length, DirectMemoryBackend()));
++  return FileMappingHandle(g_mappings.size() - 1);
++#elif REX_PLATFORM_ANDROID
+   // TODO(Triang3l): Check if memfd can be used instead on API 30+.
+   if (android_ASharedMemory_create_) {
+     int sharedmem_fd = android_ASharedMemory_create_(path.c_str(), length);
+@@ -509,6 +586,13 @@
+ }
+ 
+ void CloseFileMappingHandle(FileMappingHandle handle, const std::filesystem::path& path) {
++#if REX_PLATFORM_PS4
++  std::lock_guard lock(g_mappings_mutex);
++  if (handle >= 0 && size_t(handle) < g_mappings.size()) {
++    g_mappings[size_t(handle)].reset();  // releases its direct memory; the views are unmapped by now
++  }
++  return;
++#endif
+   close(static_cast<int>(handle));
+ #if !REX_PLATFORM_ANDROID
+   auto full_path = MakeShmName(path);
+@@ -518,6 +602,23 @@
+ 
+ void* MapFileView(FileMappingHandle handle, void* base_address, size_t length, PageAccess access,
+                   size_t file_offset) {
++#if REX_PLATFORM_PS4
++  // Reserve the view's address space; ChunkedMapping maps direct memory into it on commit.
++  ChunkedMapping* mapping = MappingFor(handle);
++  if (!mapping || !base_address) {
++    return nullptr;
++  }
++  void* at = base_address;
++  if (sceKernelReserveVirtualRange(&at, length, MAP_FIXED, 0) != 0) {
++    return nullptr;
++  }
++  if (at != base_address || !mapping->AddView(static_cast<uint8_t*>(base_address), length, file_offset)) {
++    mapping->RemoveView(static_cast<uint8_t*>(base_address));
++    sceKernelMunmap(at, length);
++    return nullptr;
++  }
++  return base_address;
++#endif
+   // file_offset must be page-aligned
+   const size_t page = page_size();
+   if (file_offset % page != 0) {
+@@ -550,6 +651,12 @@
+ }
+ 
+ bool UnmapFileView(FileMappingHandle handle, void* base_address, size_t length) {
++#if REX_PLATFORM_PS4
++  if (ChunkedMapping* mapping = MappingFor(handle)) {
++    mapping->RemoveView(static_cast<uint8_t*>(base_address));
++  }
++  return sceKernelMunmap(base_address, length) == 0;
++#endif
+   return munmap(base_address, length) == 0;
+ }
+ 

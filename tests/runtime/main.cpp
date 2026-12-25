@@ -8,15 +8,18 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <climits>
 #include <cstring>
 #include <format>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include <rex/chrono/clock.h>
 #include <rex/exception_handler.h>
+#include <rex/memory/chunked_mapping.h>
 #include <rex/memory/utils.h>
 #include <rex/thread.h>
 #include <rex/thread/fiber.h>
@@ -122,6 +125,145 @@ bool map_views_at(GuestLayout& g, uint8_t* base) {
   }
   g.mapped = std::size(kGuestViews);
   return true;
+}
+
+// ---- ChunkedMapping (the PS4's guest file mapping) against a fake backend: bookkeeping only ----
+struct FakeBackend {
+  struct Map {
+    uint8_t* address;
+    size_t size;
+    uint64_t backing;
+  };
+  uint64_t next = 0x10000000;
+  size_t largest = SIZE_MAX;  // allocations above this fail
+  size_t budget = SIZE_MAX;   // total bytes it will hand out
+  std::atomic<size_t> allocations{0}, allocated{0}, released{0};
+  std::vector<Map> maps;
+  std::vector<Map> zeroed;
+  std::mutex m;
+
+  mem::ChunkedMapping::Backend backend() {
+    return {
+        [this](size_t size, uint64_t* backing) {
+          std::lock_guard l(m);
+          if (size > largest || size > budget - allocated) return false;
+          *backing = next;
+          next += size;
+          allocations++;
+          allocated += size;
+          return true;
+        },
+        [this](uint8_t* a, size_t size, uint64_t b) {
+          std::lock_guard l(m);
+          maps.push_back({a, size, b});
+          return true;
+        },
+        [this](uint64_t, size_t size) { released += size; },
+        [this](uint8_t* a, size_t size) {
+          std::lock_guard l(m);
+          zeroed.push_back({a, size, 0});
+        },
+    };
+  }
+};
+
+constexpr size_t kC = mem::ChunkedMapping::kChunk;
+uint8_t* const kFakeA = reinterpret_cast<uint8_t*>(uintptr_t(0x100000000));  // never dereferenced
+uint8_t* const kFakeB = reinterpret_cast<uint8_t*>(uintptr_t(0x200000000));
+
+void chunked_mapping_checks() {
+  check("ChunkedMapping: a commit backs once and shows in every view of that offset", [] {
+    FakeBackend f;
+    mem::ChunkedMapping cm(64 * kC, f.backend());
+    cm.AddView(kFakeA, 16 * kC, 0);
+    cm.AddView(kFakeB, 16 * kC, 0);
+    auto r = cm.Back(kFakeA + 2 * kC + 100, 10);
+    const bool both = f.maps.size() == 2 && f.maps[0].address == kFakeA + 2 * kC &&
+                      f.maps[1].address == kFakeB + 2 * kC && f.maps[0].backing == f.maps[1].backing;
+    const bool zeroed = f.zeroed.size() == 1 && f.zeroed[0].address == kFakeA + 2 * kC && f.zeroed[0].size == kC;
+    auto again = cm.Back(kFakeB + 2 * kC, kC);  // the same chunk through the other view
+    const bool once = f.allocations == 1 && f.maps.size() == 2 && f.zeroed.size() == 1;
+    return Result{r == true && both && zeroed && again == true && once,
+                  std::format("maps {}, zeroed {}, allocations {}", f.maps.size(), f.zeroed.size(), size_t(f.allocations))};
+  });
+  check("ChunkedMapping: outside every view, empty ranges, removed views", [] {
+    FakeBackend f;
+    mem::ChunkedMapping cm(64 * kC, f.backend());
+    cm.AddView(kFakeA, 16 * kC, 0);
+    const bool outside = !cm.Back(kFakeB, kC).has_value() && !cm.Back(kFakeA + 16 * kC, kC).has_value() &&
+                         !cm.Back(kFakeA - 1, 0).has_value();
+    const bool empty = cm.Back(kFakeA + kC, 0) == true && f.allocations == 0;
+    cm.RemoveView(kFakeA);
+    const bool removed = !cm.Back(kFakeA, kC).has_value() && f.allocations == 0;
+    return Result{outside && empty && removed, std::format("outside {}, empty {}, removed {}", outside, empty, removed)};
+  });
+  check("ChunkedMapping: refuses views that are unaligned or past the end of the file", [] {
+    FakeBackend f;
+    mem::ChunkedMapping cm(16 * kC, f.backend());
+    const bool ok = !cm.AddView(kFakeA + 4096, kC, 0) && !cm.AddView(kFakeA, kC + 4096, 0) &&
+                    !cm.AddView(kFakeA, kC, 4096) && !cm.AddView(kFakeA, 2 * kC, 15 * kC) &&
+                    !cm.AddView(kFakeA, 0, 0) && cm.AddView(kFakeA, 16 * kC, 0);
+    return Result{ok, ok ? "only the aligned, in-range view accepted" : "an invalid view was accepted"};
+  });
+  check("ChunkedMapping: a view added later gets what is backed already", [] {
+    FakeBackend f;
+    mem::ChunkedMapping cm(64 * kC, f.backend());
+    cm.AddView(kFakeA, 16 * kC, 16 * kC);
+    cm.Back(kFakeA + 3 * kC, kC);  // file chunk 19
+    f.maps.clear();
+    const bool added = cm.AddView(kFakeB, 8 * kC, 16 * kC);
+    const bool ok = added && f.maps.size() == 1 && f.maps[0].address == kFakeB + 3 * kC && f.allocations == 1;
+    return Result{ok, std::format("maps on add {}", f.maps.size())};
+  });
+  check("ChunkedMapping: a large commit is one block and one map per view", [] {
+    FakeBackend f;
+    mem::ChunkedMapping cm(1024 * kC, f.backend());
+    cm.AddView(kFakeA, 512 * kC, 0);
+    cm.AddView(kFakeB, 512 * kC, 0);
+    auto r = cm.Back(kFakeA, 512 * kC);
+    const bool ok = r == true && f.allocations == 1 && f.maps.size() == 2 && f.maps[0].size == 512 * kC &&
+                    cm.backed_chunks() == 512;
+    return Result{ok, std::format("allocations {}, maps {}", size_t(f.allocations), f.maps.size())};
+  });
+  check("ChunkedMapping: falls back to one chunk at a time when a block is too big", [] {
+    FakeBackend f;
+    f.largest = kC;
+    mem::ChunkedMapping cm(64 * kC, f.backend());
+    cm.AddView(kFakeA, 64 * kC, 0);
+    auto r = cm.Back(kFakeA, 4 * kC);
+    const bool ok = r == true && f.allocations == 4 && cm.backed_chunks() == 4 && f.zeroed.size() == 4;
+    return Result{ok, std::format("allocations {}, backed {}", size_t(f.allocations), cm.backed_chunks())};
+  });
+  check("ChunkedMapping: out of backing fails, keeps what it had, and releases it all at the end", [] {
+    FakeBackend f;
+    f.budget = 3 * kC;
+    size_t released = 0;
+    bool ok = false;
+    {
+      mem::ChunkedMapping cm(64 * kC, f.backend());
+      cm.AddView(kFakeA, 64 * kC, 0);
+      auto r = cm.Back(kFakeA, 5 * kC);
+      auto still = cm.Back(kFakeA, 2 * kC);  // already backed: needs nothing new
+      ok = r == false && cm.backed_chunks() == 3 && still == true;
+    }
+    released = f.released;
+    return Result{ok && released == f.allocated,
+                  std::format("allocated {} KiB, released {} KiB", size_t(f.allocated) / 1024, released / 1024)};
+  });
+  check("ChunkedMapping: threads committing the same memory back each chunk once", [] {
+    FakeBackend f;
+    mem::ChunkedMapping cm(256 * kC, f.backend());
+    cm.AddView(kFakeA, 256 * kC, 0);
+    cm.AddView(kFakeB, 256 * kC, 0);
+    std::vector<std::thread> ts;
+    for (int t = 0; t < 8; ++t)
+      ts.emplace_back([&cm, t] {
+        for (int i = 0; i < 64; ++i) cm.Back((t % 2 ? kFakeB : kFakeA) + size_t((i * 7 + t) % 256) * kC, 2 * kC);
+      });
+    for (auto& t : ts) t.join();
+    const size_t backed = cm.backed_chunks();
+    return Result{f.allocated == backed * kC, std::format("{} chunks backed, {} KiB allocated", backed, size_t(f.allocated) / 1024)};
+  });
 }
 
 }  // namespace
@@ -323,6 +465,8 @@ int main() {
   }
   rex::arch::ExceptionHandler::Uninstall(on_exception, nullptr);
 
+  chunked_mapping_checks();
+
   // ---- the guest address space exactly as ReXGlue builds it ----
   harness::running("guest memory: 4.5 GiB mapping, 9 aliased views");
   check("guest memory: ReXGlue's 4.5 GiB mapping with 9 aliased views", [] {
@@ -339,16 +483,35 @@ int main() {
       mem::CloseFileMappingHandle(g.handle, name);
       return Result{false, "no base 2^32..2^63 fits all views"};
     }
-    // 0xA0001000 (physical 64K view), 0xE0000000 (physical 4K view, +0x1000) and the raw
-    // physical view at 0x100001000 are the same byte.
+    // Commit first, as the guest heaps do: on the PS4 a view has no memory until then.
+    const auto commit = [&](uint64_t guest) {
+      return mem::AllocFixed(g.base + guest, 64 * 1024, mem::AllocationType::kCommit, mem::PageAccess::kReadWrite) ==
+             g.base + guest;
+    };
+    const bool committed = commit(0xA0000000) && commit(0x90000000);
+    if (!committed) {
+      unmap_views(g, g.mapped);
+      mem::CloseFileMappingHandle(g.handle, name);
+      return Result{false, std::format("base 2^{}, commit FAILED", bit)};
+    }
+    const bool fresh_zero = g.base[0xA0002000] == 0 && g.base[0x90000020] == 0;
+    // 0xA0001000 (physical 64K view), the physical 4K view at 0xE0000000 and the raw physical view at
+    // 0x100001000 are the same byte. The 4K view's file offset is 0x100001000 rounded down to the
+    // allocation granularity, so with pages above 4 KiB (the PS4: 16 KiB) the byte is at 0xE0001000.
+    const uint64_t e0 = 0xE0000000 + 0x1000 - (0x1000 & ~uint64_t(gran - 1));
     g.base[0xA0001000] = 0x5A;
-    const bool alias = g.base[0xE0000000] == 0x5A && g.base[0x100001000] == 0x5A;
+    const bool alias = g.base[e0] == 0x5A && g.base[0x100001000] == 0x5A;
     g.base[0x90000010] = 0x3C;  // xex 4K view aliases the xex 64K view
     const bool alias2 = g.base[0x80000010] == 0x3C;
+    // Decommit is a protection change: the data is still there after a recommit.
+    const bool kept = mem::DeallocFixed(g.base + 0xA0000000, 64 * 1024, mem::DeallocationType::kDecommit) &&
+                      commit(0xA0000000) && g.base[0xA0001000] == 0x5A;
     unmap_views(g, g.mapped);
     mem::CloseFileMappingHandle(g.handle, name);
-    return Result{alias && alias2, std::format("base 2^{}, physical aliases {}, xex aliases {}", bit,
-                                               alias ? "ok" : "WRONG", alias2 ? "ok" : "WRONG")};
+    return Result{alias && alias2 && fresh_zero && kept,
+                  std::format("base 2^{}, physical aliases {}, xex aliases {}, fresh memory {}, decommit {}", bit,
+                              alias ? "ok" : "WRONG", alias2 ? "ok" : "WRONG", fresh_zero ? "zero" : "NOT zero",
+                              kept ? "keeps data" : "LOST data")};
   });
 
 #if defined(__ORBIS__)
