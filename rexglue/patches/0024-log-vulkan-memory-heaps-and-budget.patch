@@ -1,0 +1,106 @@
+diff --git a/include/rex/ui/vulkan/device.h b/include/rex/ui/vulkan/device.h
+--- a/include/rex/ui/vulkan/device.h
++++ b/include/rex/ui/vulkan/device.h
+@@ -12,6 +12,7 @@
+ 
+ #include <memory>
+ #include <mutex>
++#include <string>
+ #include <vector>
+ 
+ #include <rex/ui/vulkan/instance.h>
+@@ -288,6 +289,10 @@
+ 
+   const MemoryTypes& memory_types() const { return memory_types_; }
+ 
++  // One line for logs: each memory heap's size, with usage and budget when VK_EXT_memory_budget is
++  // enabled, and each memory type's heap and flags.
++  std::string DescribeMemory() const;
++
+  private:
+   explicit VulkanDevice(const VulkanInstance* vulkan_instance, VkPhysicalDevice physical_device);
+ 
+diff --git a/src/ui/vulkan/vulkan_device.cpp b/src/ui/vulkan/vulkan_device.cpp
+--- a/src/ui/vulkan/vulkan_device.cpp
++++ b/src/ui/vulkan/vulkan_device.cpp
+@@ -11,6 +11,7 @@
+ 
+ #include <algorithm>
+ #include <cstring>
++#include <format>
+ #include <string>
+ #include <unordered_map>
+ #include <vector>
+@@ -847,10 +848,42 @@
+       device->memory_types_.host_cached |= memory_type_bit;
+     }
+   }
++  REXLOG_INFO("Vulkan memory: {}", device->DescribeMemory());
+ 
+   return device;
+ }
+ 
++std::string VulkanDevice::DescribeMemory() const {
++  const VulkanInstance::Functions& ifn = vulkan_instance_->functions();
++  VkPhysicalDeviceMemoryBudgetPropertiesEXT budget = {};
++  budget.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
++  VkPhysicalDeviceMemoryProperties2 properties = {};
++  properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
++  const bool has_budget = extensions_.ext_EXT_memory_budget &&
++                          vulkan_instance_->extensions().ext_1_1_KHR_get_physical_device_properties2;
++  if (has_budget) {
++    properties.pNext = &budget;
++    ifn.vkGetPhysicalDeviceMemoryProperties2(physical_device_, &properties);
++  } else {
++    ifn.vkGetPhysicalDeviceMemoryProperties(physical_device_, &properties.memoryProperties);
++  }
++  const VkPhysicalDeviceMemoryProperties& memory = properties.memoryProperties;
++  std::string description;
++  for (uint32_t i = 0; i < memory.memoryHeapCount; ++i) {
++    description += std::format("{}heap {}: {} MiB{}", i ? "; " : "", i, memory.memoryHeaps[i].size >> 20,
++                               (memory.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) ? " device-local" : "");
++    if (has_budget) {
++      description += std::format(", {} MiB used of a {} MiB budget", budget.heapUsage[i] >> 20,
++                                 budget.heapBudget[i] >> 20);
++    }
++  }
++  for (uint32_t i = 0; i < memory.memoryTypeCount; ++i) {
++    description += std::format("; type {}: heap {}, flags 0x{:X}", i, memory.memoryTypes[i].heapIndex,
++                               uint32_t(memory.memoryTypes[i].propertyFlags));
++  }
++  return description;
++}
++
+ VulkanDevice::~VulkanDevice() {
+   if (device_) {
+     vulkan_instance_->functions().vkDestroyDevice(device_, nullptr);
+diff --git a/src/ui/vulkan/vulkan_upload_buffer_pool.cpp b/src/ui/vulkan/vulkan_upload_buffer_pool.cpp
+--- a/src/ui/vulkan/vulkan_upload_buffer_pool.cpp
++++ b/src/ui/vulkan/vulkan_upload_buffer_pool.cpp
+@@ -144,6 +144,11 @@
+   VkDeviceMemory memory;
+   if (dfn.vkAllocateMemory(device, &memory_allocate_info, nullptr, &memory) != VK_SUCCESS) {
+     REXLOG_ERROR("Failed to allocate {} bytes of Vulkan upload buffer memory", allocation_size_);
++    static bool told = false;
++    if (!told) {
++      told = true;
++      REXLOG_ERROR("Vulkan memory at the first upload buffer failure: {}", vulkan_device_->DescribeMemory());
++    }
+     dfn.vkDestroyBuffer(device, buffer, nullptr);
+     return nullptr;
+   }
+diff --git a/src/graphics/vulkan/render_target_cache.cpp b/src/graphics/vulkan/render_target_cache.cpp
+--- a/src/graphics/vulkan/render_target_cache.cpp
++++ b/src/graphics/vulkan/render_target_cache.cpp
+@@ -1916,6 +1916,11 @@
+         "image",
+         image_create_info.extent.width, image_create_info.extent.height,
+         uint32_t(1) << uint32_t(key.msaa_samples), key.GetFormatName());
++    static bool told = false;
++    if (!told) {
++      told = true;
++      REXGPU_ERROR("Vulkan memory at the first render target failure: {}", vulkan_device->DescribeMemory());
++    }
+     return nullptr;
+   }
+ 

@@ -1,0 +1,41 @@
+diff --git a/src/ui/vulkan/vulkan_instance.cpp b/src/ui/vulkan/vulkan_instance.cpp
+--- a/src/ui/vulkan/vulkan_instance.cpp
++++ b/src/ui/vulkan/vulkan_instance.cpp
+@@ -28,6 +28,12 @@
+ REXCVAR_DEFINE_BOOL(vulkan_log_debug_messages, true, "UI/Vulkan", "Log Vulkan debug messages");
+ 
+ #if REX_PLATFORM_PS4
++#include <orbis/libkernel.h>
++
++#include <algorithm>
++#include <cstdlib>
++#include <format>
++
+ // The RADV ICD's entry point (no public header: a loader finds it by name, and here we are the loader).
+ extern "C" PFN_vkVoidFunction vk_icdGetInstanceProcAddr(VkInstance instance, const char* pName);
+ #endif
+@@ -82,6 +88,24 @@
+ #elif REX_PLATFORM_PS4
+   // No loader and no shared objects: the RADV ICD is linked in, and its entry point is the loader.
+   (void)loader_loaded;
++  // The driver takes all GPU memory from one direct memory arena, reserved once; its own size ladder
++  // gave 2 GiB, which a match fills (shared memory plus the texture cache). Take more of what is
++  // free, keeping room for guest memory and thread stacks. A size the driver cannot reserve leaves
++  // no GPU at all, so below 2 GiB the ladder decides. ORBIS_ARENA_MIB set by the user wins.
++  if (!std::getenv("ORBIS_ARENA_MIB")) {
++    constexpr size_t kMiB = 1024 * 1024, kKeepFree = 1536 * kMiB, kMax = 3072 * kMiB, kMin = 2048 * kMiB;
++    size_t free_size = 0;
++    off_t free_at = 0;
++    // The OpenOrbis header declares the out parameters by value; the kernel writes through them.
++    sceKernelAvailableDirectMemorySize(0, off_t(sceKernelGetDirectMemorySize()), 0, reinterpret_cast<off_t>(&free_at),
++                                       reinterpret_cast<size_t>(&free_size));
++    const size_t arena = free_size > kKeepFree ? std::min(kMax, (free_size - kKeepFree) / (256 * kMiB) * (256 * kMiB)) : 0;
++    if (arena >= kMin) {
++      setenv("ORBIS_ARENA_MIB", std::format("{}", arena / kMiB).c_str(), 1);
++    }
++    REXLOG_INFO("Vulkan: {} MiB of direct memory free, GPU arena {}", free_size / kMiB,
++                arena >= kMin ? std::format("{} MiB", arena / kMiB) : std::string("left to the driver"));
++  }
+   ifn.vkGetInstanceProcAddr = vk_icdGetInstanceProcAddr;  // vkDestroyInstance: after creation
+ #else
+   loader_loaded = vulkan_instance->loader_.Load(platform::lib_names::kVulkanLoader);

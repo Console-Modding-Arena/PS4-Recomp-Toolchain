@@ -1,0 +1,163 @@
+diff --git a/src/core/CMakeLists.txt b/src/core/CMakeLists.txt
+--- a/src/core/CMakeLists.txt
++++ b/src/core/CMakeLists.txt
+@@ -78,6 +78,8 @@
+         # Route every fma call, generated code included, through the SDK libc fix in fma_ps4.cpp.
+         target_sources(rexcore PRIVATE fma_ps4.cpp)
+         target_link_options(rexcore PUBLIC "LINKER:--wrap=fma")
++        # Thread census (threading_posix.cpp): every pthread_create/exit in the binary, Mesa included.
++        target_link_options(rexcore PUBLIC "LINKER:--wrap=pthread_create" "LINKER:--wrap=pthread_exit")
+     endif()
+ endif()
+ 
+diff --git a/src/system/CMakeLists.txt b/src/system/CMakeLists.txt
+--- a/src/system/CMakeLists.txt
++++ b/src/system/CMakeLists.txt
+@@ -112,6 +112,7 @@
+     target_link_libraries(rexruntime PUBLIC $<LINK_ONLY:ps4-vkloader> SceNet)
+     # rexcore's fma wrap (src/core), passed on: rexcore is linked PRIVATE.
+     target_link_options(rexruntime PUBLIC "LINKER:--wrap=fma")
++    target_link_options(rexruntime PUBLIC "LINKER:--wrap=pthread_create" "LINKER:--wrap=pthread_exit")
+ endif()
+ 
+ if(REXGLUE_ENABLE_TRACY)
+diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
+--- a/src/core/threading_posix.cpp
++++ b/src/core/threading_posix.cpp
+@@ -41,6 +41,9 @@
+ #include <algorithm>
+ #include <cstring>
+ #include <vector>
++#include <string>
++#include <new>
++#include <format>
+ 
+ #include <execinfo.h>
+ #include <pthread.h>
+@@ -146,6 +149,118 @@
+ extern "C" int __unw_step(void* cursor);
+ extern "C" int __unw_get_reg(void* cursor, int reg, uint64_t* value);
+ constexpr int kUnwRegIp = -1;
++#endif
++
++#if REX_PLATFORM_PS4
++// Thread census: every pthread_create in the binary (-Wl,--wrap, Mesa and libc++ included) counted
++// by its creator, so a failed creation can say who holds the threads. Nothing here logs: logging can
++// start a thread. shortcut: creators come from a stack scan (some entries stale) and slots are
++// claimed without ordering their pcs; fine for a diagnostic, drop it once the thread limit is fixed.
++namespace {
++constexpr int kCensusFrames = 6;
++constexpr int kCensusSlots = 48;
++struct CensusSlot {
++  std::atomic<uint64_t> key{0};
++  void* pcs[kCensusFrames]{};
++  std::atomic<int> created{0}, live{0};
++};
++std::array<CensusSlot, kCensusSlots> g_census;
++std::atomic<int> g_census_live{0}, g_census_created{0}, g_census_unsorted{0};
++thread_local CensusSlot* t_census_slot = nullptr;
++struct CensusStart {
++  void* (*fn)(void*);
++  void* arg;
++  CensusSlot* slot;
++};
++
++void CensusLeave() {
++  if (CensusSlot* s = t_census_slot) {
++    t_census_slot = nullptr;
++    s->live.fetch_sub(1, std::memory_order_relaxed);
++    g_census_live.fetch_sub(1, std::memory_order_relaxed);
++  }
++}
++
++void* CensusTrampoline(void* p) {
++  const CensusStart start = *static_cast<CensusStart*>(p);
++  delete static_cast<CensusStart*>(p);
++  t_census_slot = start.slot;
++  void* result = start.fn(start.arg);
++  CensusLeave();
++  return result;
++}
++
++CensusSlot* CensusSlotFor() {
++  static uintptr_t lo = 0, hi = 0;
++  if (!hi) {
++    void* start = nullptr;
++    void* end = nullptr;
++    int prot = 0;
++    if (sceKernelQueryMemoryProtection(reinterpret_cast<void*>(&CensusSlotFor), &start, &end, &prot) == 0) {
++      lo = reinterpret_cast<uintptr_t>(start);
++      hi = reinterpret_cast<uintptr_t>(end);
++    }
++  }
++  void* pcs[kCensusFrames]{};
++  int n = 0;
++  uint64_t key = 1469598103934665603ull;
++  const auto* sp = static_cast<const uint64_t*>(__builtin_frame_address(0));
++  for (int i = 0; hi && i < 512 && n < kCensusFrames; ++i) {
++    if (sp[i] >= lo && sp[i] < hi) {
++      pcs[n++] = reinterpret_cast<void*>(sp[i]);
++      key = (key ^ sp[i]) * 1099511628211ull;
++    }
++  }
++  for (auto& s : g_census) {
++    uint64_t k = s.key.load(std::memory_order_acquire);
++    if (k == key) return &s;
++    if (k == 0 && s.key.compare_exchange_strong(k, key)) {
++      std::memcpy(s.pcs, pcs, sizeof(pcs));
++      return &s;
++    }
++    if (k == key) return &s;
++  }
++  g_census_unsorted.fetch_add(1, std::memory_order_relaxed);
++  return nullptr;
++}
++
++std::string CensusReport() {
++  std::string r = std::format("threads alive {} of {} created", g_census_live.load(), g_census_created.load());
++  for (const auto& s : g_census) {
++    if (!s.key.load()) continue;
++    r += std::format("; {} alive/{} created by", s.live.load(), s.created.load());
++    for (void* pc : s.pcs)
++      if (pc) r += std::format(" {}", pc);
++  }
++  if (int u = g_census_unsorted.load()) r += std::format("; {} creations not sorted (table full)", u);
++  return r;
++}
++}  // namespace
++
++extern "C" int __real_pthread_create(pthread_t*, const pthread_attr_t*, void* (*)(void*), void*);
++extern "C" int __wrap_pthread_create(pthread_t* thread, const pthread_attr_t* attr, void* (*fn)(void*), void* arg) {
++  CensusSlot* slot = CensusSlotFor();
++  auto* start = new (std::nothrow) CensusStart{fn, arg, slot};
++  if (!start || !slot) {
++    delete start;
++    return __real_pthread_create(thread, attr, fn, arg);
++  }
++  const int rc = __real_pthread_create(thread, attr, CensusTrampoline, start);
++  if (rc != 0) {
++    delete start;
++    return rc;
++  }
++  slot->created.fetch_add(1, std::memory_order_relaxed);
++  slot->live.fetch_add(1, std::memory_order_relaxed);
++  g_census_created.fetch_add(1, std::memory_order_relaxed);
++  g_census_live.fetch_add(1, std::memory_order_relaxed);
++  return rc;
++}
++extern "C" [[noreturn]] void __real_pthread_exit(void*);
++extern "C" [[noreturn]] void __wrap_pthread_exit(void* value) {
++  CensusLeave();
++  __real_pthread_exit(value);
++}
+ #endif
+ 
+ #if REX_PLATFORM_PS4
+@@ -894,6 +1009,7 @@
+                  "memory available {} KiB, kernel threads in this process {}, rex threads {}",
+                  step, rc, std::strerror(rc), stack_size / 1024, flexible / 1024, direct / 1024, kernel_threads,
+                  registered);
++    REXSYS_ERROR("Thread census: {}", CensusReport());
+ #else
+     REXSYS_ERROR("Thread creation: {} failed: {} ({}), stack {} KiB", step, rc, std::strerror(rc),
+                  stack_size / 1024);

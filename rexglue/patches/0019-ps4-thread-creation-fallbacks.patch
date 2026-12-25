@@ -1,0 +1,41 @@
+diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
+--- a/src/core/threading_posix.cpp
++++ b/src/core/threading_posix.cpp
+@@ -984,6 +984,37 @@
+       LogCreateFailure("pthread_create", rc, params.stack_size);
+ #if REX_PLATFORM_PS4
+       FreeStack();
++      // WWE's 16th thread got EAGAIN with memory and stack to spare while the hardware suite ran 32
++      // of the same shape: retry three ways, each logged, to keep running and learn which limit it is.
++      // shortcut: the retries drop initial_priority (no current caller sets it on this path); remove
++      // the fallbacks once the limit is known and fixed at its source.
++      struct Retry {
++        const char* what;
++        size_t stack;
++        int delay_ms;
++      };
++      const Retry retries[] = {{"the same stack after 20 ms", params.stack_size, 20},
++                               {"a 1 MiB stack", size_t(1) << 20, 0},
++                               {"libkernel's default stack", 0, 0}};
++      for (const Retry& r : retries) {
++        if (r.delay_ms) usleep(useconds_t(r.delay_ms) * 1000);
++        pthread_attr_t retry_attr;
++        int retry_rc = pthread_attr_init(&retry_attr);
++        if (retry_rc == 0 && r.stack != 0) {
++          retry_rc = AllocateStack(r.stack)
++                         ? pthread_attr_setstack(&retry_attr, stack_.base + kStackGuard, stack_.size - kStackGuard)
++                         : -1;
++        }
++        if (retry_rc == 0) retry_rc = pthread_create(&thread_, &retry_attr, ThreadStartRoutine, start_data);
++        pthread_attr_destroy(&retry_attr);
++        if (retry_rc == 0) {
++          REXSYS_WARN("Thread creation: succeeded with {} after pthread_create failed", r.what);
++          pthread_attr_destroy(&attr);
++          return true;
++        }
++        REXSYS_ERROR("Thread creation: retry with {} failed: {}", r.what, retry_rc);
++        FreeStack();
++      }
+ #endif
+       pthread_attr_destroy(&attr);
+       return false;

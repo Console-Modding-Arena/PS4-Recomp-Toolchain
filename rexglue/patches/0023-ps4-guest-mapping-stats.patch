@@ -1,0 +1,73 @@
+diff --git a/src/core/memory_posix.cpp b/src/core/memory_posix.cpp
+--- a/src/core/memory_posix.cpp
++++ b/src/core/memory_posix.cpp
+@@ -9,6 +9,7 @@
+  * @modified    Tom Clay & Rien Gupta, 2026 - Adapted for ReXGlue runtime (POSIX + macOS)
+  */
+ 
++#include <format>
+ #include <cerrno>
+ #include <cstddef>
+ #include <cstdio>
+@@ -259,6 +260,9 @@
+   std::lock_guard lock(g_mappings_mutex);
+   return handle >= 0 && size_t(handle) < g_mappings.size() ? g_mappings[size_t(handle)].get() : nullptr;
+ }
++
++// For thread-creation failure reports: how many kernel objects the guest mapping has made.
++std::atomic<uint64_t> g_dmem_allocs{0}, g_dmem_bytes{0}, g_dmem_maps{0};
+ 
+ ChunkedMapping::Backend DirectMemoryBackend() {
+   return {
+@@ -267,10 +271,15 @@
+         const int32_t rc = sceKernelAllocateDirectMemory(0, off_t(sceKernelGetDirectMemorySize()), size,
+                                                          ChunkedMapping::kChunk, ORBIS_KERNEL_WB_ONION, &phys);
+         *backing = uint64_t(phys);
++        if (rc == 0) {
++          g_dmem_allocs.fetch_add(1, std::memory_order_relaxed);
++          g_dmem_bytes.fetch_add(size, std::memory_order_relaxed);
++        }
+         return rc == 0;
+       },
+       [](uint8_t* address, size_t size, uint64_t backing) {
+         void* at = address;
++        g_dmem_maps.fetch_add(1, std::memory_order_relaxed);
+         return sceKernelMapDirectMemory(&at, size, ORBIS_KERNEL_PROT_CPU_RW, MAP_FIXED, off_t(backing),
+                                         ChunkedMapping::kChunk) == 0 &&
+                at == address;
+@@ -299,6 +308,11 @@
+   return std::nullopt;
+ }
+ }  // namespace
++
++std::string GuestMappingStats() {
++  return std::format("guest mapping: {} direct memory allocations ({} MiB), {} map calls", g_dmem_allocs.load(),
++                     g_dmem_bytes.load() / (1024 * 1024), g_dmem_maps.load());
++}
+ #endif  // REX_PLATFORM_PS4
+ 
+ void* AllocFixed(void* base_address, size_t length, AllocationType allocation_type,
+diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
+--- a/src/core/threading_posix.cpp
++++ b/src/core/threading_posix.cpp
+@@ -89,6 +89,12 @@
+ #define REX_HAS_SIGEV_THREAD_ID 0
+ #endif
+ 
++#if REX_PLATFORM_PS4
++namespace rex::memory {
++std::string GuestMappingStats();  // memory_posix.cpp
++}
++#endif
++
+ namespace rex::thread {
+ 
+ // ---- thread stack dump (DumpThreadStacks): a registry of live threads, and a signal that makes each
+@@ -1072,6 +1078,7 @@
+     pthread_getschedparam(pthread_self(), &policy, &creator);
+     REXSYS_ERROR("Thread creation: the creating thread has policy {} priority {}", policy, creator.sched_priority);
+     REXSYS_ERROR("Thread creation probes: {}", CreationProbes());
++    REXSYS_ERROR("Thread creation: {}", ::rex::memory::GuestMappingStats());
+ #else
+     REXSYS_ERROR("Thread creation: {} failed: {} ({}), stack {} KiB", step, rc, std::strerror(rc),
+                  stack_size / 1024);
