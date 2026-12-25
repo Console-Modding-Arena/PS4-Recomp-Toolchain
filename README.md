@@ -12,6 +12,9 @@ First user: [WWE-AllStars-PS4-Recomp](https://github.com/Console-Modding-Arena/W
 - A hello-world eboot used as a go/no-go test on real hardware
 - CI that builds all of the above
 
+Before a new port or a long debug session, read [docs/ps4-notes.md](docs/ps4-notes.md):
+the traps already hit on the PS4, a checklist for the first run, and the debugging kit.
+
 ## What never lives here
 
 No game files, no `default.xex`, no recompiled game code, no shaders converted from a game,
