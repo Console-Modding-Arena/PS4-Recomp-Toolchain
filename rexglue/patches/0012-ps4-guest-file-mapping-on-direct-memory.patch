@@ -298,7 +298,7 @@ diff --git a/src/core/memory_posix.cpp b/src/core/memory_posix.cpp
    close(static_cast<int>(handle));
  #if !REX_PLATFORM_ANDROID
    auto full_path = MakeShmName(path);
-@@ -518,6 +602,23 @@
+@@ -518,6 +602,31 @@
  
  void* MapFileView(FileMappingHandle handle, void* base_address, size_t length, PageAccess access,
                    size_t file_offset) {
@@ -306,6 +306,14 @@ diff --git a/src/core/memory_posix.cpp b/src/core/memory_posix.cpp
 +  // Reserve the view's address space; ChunkedMapping maps direct memory into it on commit.
 +  ChunkedMapping* mapping = MappingFor(handle);
 +  if (!mapping || !base_address) {
++    return nullptr;
++  }
++  // MAP_FIXED replaces whatever is mapped there (on hardware it wiped the heap: 2026-12-25), so a
++  // range already in use is refused and Memory::Initialize tries its next base.
++  // shortcut: query then reserve is not atomic; views are only mapped at startup.
++  OrbisKernelVirtualQueryInfo in_use{};
++  if (sceKernelVirtualQuery(base_address, 1 /* the region at or after */, &in_use, sizeof(in_use)) == 0 &&
++      static_cast<uint8_t*>(in_use.unk01) < static_cast<uint8_t*>(base_address) + length) {
 +    return nullptr;
 +  }
 +  void* at = base_address;
@@ -322,7 +330,7 @@ diff --git a/src/core/memory_posix.cpp b/src/core/memory_posix.cpp
    // file_offset must be page-aligned
    const size_t page = page_size();
    if (file_offset % page != 0) {
-@@ -550,6 +651,12 @@
+@@ -550,6 +659,12 @@
  }
  
  bool UnmapFileView(FileMappingHandle handle, void* base_address, size_t length) {
