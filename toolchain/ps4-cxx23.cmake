@@ -53,6 +53,9 @@ if(_done EQUAL -1)
   endforeach()
 endif()
 
+# .bss gets file bytes (ps4-data-in-file.ld says why). After the kit's include, which sets this.
+string(APPEND CMAKE_EXE_LINKER_FLAGS_INIT " -Wl,--script=${CMAKE_CURRENT_LIST_DIR}/ps4-data-in-file.ld")
+
 set(CMAKE_C_STANDARD_LIBRARIES
     "-lc -lkernel ${PS4_LIBCXX}/lib/libc++.a ${OO_PS4_TOOLCHAIN}/lib/libunwind.a ${ORBIS_CRT1}")
 set(CMAKE_CXX_STANDARD_LIBRARIES "${CMAKE_C_STANDARD_LIBRARIES}")

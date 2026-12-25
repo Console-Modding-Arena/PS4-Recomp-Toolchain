@@ -112,7 +112,10 @@ jobs:
           if grep -q 'libSceLibcInternal' "$RUNNER_TEMP/suite.dyn"; then
             echo "!! $elf links Sony's libc (libSceLibcInternal)" >&2; grep NEEDED "$RUNNER_TEMP/suite.dyn" >&2; exit 1
           fi
-          echo "OK: $elf built against our libc++ only, without Sony's libc"
+          # The last RW segment must be all file bytes (toolchain/ps4-data-in-file.ld): the PS4 refused
+          # an eboot whose relocations pointed into a .bss past the end of the file.
+          llvm-readelf -lW "$elf" | awk '$1=="LOAD" && $7 ~ /W/ {f=$5; m=$6} END{if (f!=m) {print "!! last RW segment filesz " f " != memsz " m > "/dev/stderr"; exit 1}}'
+          echo "OK: $elf built against our libc++ only, without Sony's libc, data segment all in the file"
 
       - id: pkg
         uses: ./.github/actions/ps4-package
