@@ -38,10 +38,11 @@ diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
  #include <pthread.h>
  #include <semaphore.h>
  
-@@ -76,6 +81,157 @@
+@@ -75,7 +80,201 @@
+ #endif
  
  namespace rex::thread {
- 
++
 +// ---- thread stack dump (DumpThreadStacks): a registry of live threads, and a signal that makes each
 +// one record its own call stack into its slot. The handler takes no lock and allocates nothing.
 +namespace {
@@ -53,7 +54,11 @@ diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
 +  char name[32]{};
 +  std::atomic<int> frames{-1};  // -1 until the thread answers
 +  void* pc[kStackDumpFrames]{};
++  int scanned = 0;  // PS4: return-address candidates found on the stack, after the unwound frames
++  void* scan[kStackDumpFrames]{};
 +};
++// The code range the stack scan keeps (the binary holding DumpThreadStacks), set before signalling.
++std::atomic<uintptr_t> g_scan_lo{0}, g_scan_hi{0};
 +std::array<StackDumpSlot, 256> g_stack_dump;
 +std::mutex g_stack_dump_mutex;  // registry changes and dumps; never taken in the handler
 +
@@ -101,6 +106,26 @@ diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
 +constexpr int kUnwRegIp = -1;
 +#endif
 +
++#if REX_PLATFORM_PS4
++// When unwinding stops early, the words on the stack that point into the binary's code are the
++// likely callers (some are stale: the reader checks each is preceded by a call). Stops at the end
++// of the stack's mapping.
++int StackDumpScan(uint64_t rsp, void** out) {
++  const uintptr_t lo = g_scan_lo.load(std::memory_order_relaxed), hi = g_scan_hi.load(std::memory_order_relaxed);
++  void* start = nullptr;
++  void* end = nullptr;
++  int prot = 0;
++  if (lo == hi || sceKernelQueryMemoryProtection(reinterpret_cast<void*>(rsp), &start, &end, &prot) != 0) return 0;
++  int n = 0;
++  for (auto* p = reinterpret_cast<const uint64_t*>(rsp); n < kStackDumpFrames && p + 1 <= static_cast<const uint64_t*>(end) &&
++                                                         p < reinterpret_cast<const uint64_t*>(rsp) + 2048;
++       ++p) {
++    if (*p >= lo && *p < hi) out[n++] = reinterpret_cast<void*>(*p);
++  }
++  return n;
++}
++#endif
++
 +// The interrupted thread's stack, from the signal context.
 +int StackDumpRecord(void* context, void** pc) {
 +#if REX_PLATFORM_PS4
@@ -127,10 +152,14 @@ diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
 +  return backtrace(pc, kStackDumpFrames);  // glibc and macOS unwind through the signal frame
 +#endif
 +}
-+
+ 
 +void StackDumpHandler(int, siginfo_t*, void* context) {
 +  if (StackDumpSlot* s = StackDumpFind(pthread_self())) {
-+    s->frames.store(StackDumpRecord(context, s->pc), std::memory_order_release);
++    const int frames = StackDumpRecord(context, s->pc);
++#if REX_PLATFORM_PS4
++    s->scanned = frames < 4 ? StackDumpScan(uint64_t(static_cast<const rex::arch::freebsd::Ucontext*>(context)->uc_mcontext.mc_rsp), s->scan) : 0;
++#endif
++    s->frames.store(frames, std::memory_order_release);
 +  }
 +}
 +
@@ -155,8 +184,17 @@ diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
 +    action.sa_flags = SA_SIGINFO | SA_RESTART;
 +    sigemptyset(&action.sa_mask);
 +    installed = sigaction(kStackDumpSignal, &action, nullptr) == 0;
++#if REX_PLATFORM_PS4
++    void* start = nullptr;
++    void* end = nullptr;
++    int prot = 0;
++    if (sceKernelQueryMemoryProtection(reinterpret_cast<void*>(&DumpThreadStacks), &start, &end, &prot) == 0) {
++      g_scan_lo = reinterpret_cast<uintptr_t>(start);
++      g_scan_hi = reinterpret_cast<uintptr_t>(end);
++    }
++#endif
 +  }
-+  char line[512];
++  char line[1024];
 +  int threads = 0;
 +  for (const auto& s : g_stack_dump) threads += s.used.load(std::memory_order_acquire);
 +  StackDumpWrite(fd, line, size_t(snprintf(line, sizeof(line), "%d threads%s\n", threads,
@@ -188,6 +226,12 @@ diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
 +    for (int i = 0; i < frames && at < int(sizeof(line)) - 24; ++i) {
 +      at += snprintf(line + at, sizeof(line) - size_t(at), " %p", s.pc[i]);
 +    }
++    if (s.scanned > 0 && at < int(sizeof(line)) - 24) {
++      at += snprintf(line + at, sizeof(line) - size_t(at), " | stack:");
++      for (int i = 0; i < s.scanned && at < int(sizeof(line)) - 24; ++i) {
++        at += snprintf(line + at, sizeof(line) - size_t(at), " %p", s.scan[i]);
++      }
++    }
 +    at += snprintf(line + at, sizeof(line) - size_t(at), "\n");
 +    StackDumpWrite(fd, line, size_t(std::min(at, int(sizeof(line)) - 1)));
 +  }
@@ -196,7 +240,7 @@ diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
  #if REX_PLATFORM_ANDROID
  // May be null if no dynamically loaded functions are required.
  static void* android_libc_;
-@@ -758,6 +914,7 @@
+@@ -758,6 +957,7 @@
  #else
        pthread_setname_np(thread_, std::string(name).c_str());
  #endif
@@ -204,7 +248,7 @@ diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
  #if REX_THREAD_STORES_NAME
        SetStoredName(name);
  #endif
-@@ -1002,6 +1159,7 @@
+@@ -1002,6 +1202,7 @@
        cond_.notify_all();
      }
      if (is_current_thread) {
@@ -212,7 +256,7 @@ diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
        pthread_exit(reinterpret_cast<void*>(exit_code));
      } else {
  #if REX_PLATFORM_ANDROID
-@@ -1438,6 +1596,7 @@
+@@ -1438,6 +1639,7 @@
  
    current_thread_ = thread;
    current_thread_condition_ = &thread->handle_;
@@ -220,7 +264,7 @@ diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
    {
      std::unique_lock<std::mutex> lock(thread->handle_.state_mutex_);
      thread->handle_.state_ = create_suspended ? State::kSuspended : State::kRunning;
-@@ -1472,6 +1631,7 @@
+@@ -1472,6 +1674,7 @@
      thread->handle_.cond_.notify_all();
    }
  
@@ -228,7 +272,7 @@ diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
    current_thread_ = nullptr;
    current_thread_condition_ = nullptr;
    return nullptr;
-@@ -1530,6 +1690,7 @@
+@@ -1530,6 +1733,7 @@
  }
  
  void set_current_thread_name(const std::string_view name) {
@@ -236,3 +280,38 @@ diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
  #if defined(__APPLE__)
    pthread_setname_np(std::string(name).c_str());
  #elif REX_PLATFORM_PS4
+diff --git a/src/graphics/command_processor.cpp b/src/graphics/command_processor.cpp
+--- a/src/graphics/command_processor.cpp
++++ b/src/graphics/command_processor.cpp
+@@ -10,6 +10,7 @@
+  */
+ 
+ #include <algorithm>
++#include <chrono>
+ #include <cinttypes>
+ #include <cmath>
+ #include <cstring>
+@@ -989,6 +990,9 @@
+ 
+   bool is_memory = (wait_info & 0x10) != 0;
+ 
++  // Hang diagnosis: one warning if this wait outlasts any real frame by far.
++  const auto wait_started = std::chrono::steady_clock::now();
++  bool reported = false;
+   bool matched = false;
+   do {
+     uint32_t value = 0;
+@@ -1029,6 +1033,13 @@
+         matched = true;
+         break;
+     }
++    if (!matched && !reported &&
++        std::chrono::steady_clock::now() - wait_started > std::chrono::seconds(5)) {
++      reported = true;
++      REXGPU_WARN("GPU: WAIT_REG_MEM still waiting after 5 s: {} {:08X}, function {}, ref {:08X}, mask {:08X}, "
++                  "value now {:08X}",
++                  is_memory ? "memory" : "register", poll_reg_addr, wait_info & 0x7, ref, mask, value);
++    }
+     if (!matched) {
+       // Wait.
+       if (wait >= 0x100) {
