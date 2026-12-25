@@ -1,0 +1,13 @@
+diff --git a/src/ui/vulkan/vulkan_instance.cpp b/src/ui/vulkan/vulkan_instance.cpp
+--- a/src/ui/vulkan/vulkan_instance.cpp
++++ b/src/ui/vulkan/vulkan_instance.cpp
+@@ -107,6 +107,9 @@
+     REXLOG_INFO("Vulkan: {} MiB of direct memory free, GPU arena {}", free_size / kMiB,
+                 arena >= kMin ? std::format("{} MiB", arena / kMiB) : std::string("left to the driver"));
+   }
++  // The system suspends an app before closing it (PS button, Close Application) and crashes it
++  // (0xa0d0c00a) unless it calls sceGnmSubmitDone; the driver does that each present only when asked.
++  setenv("ORBIS_SUBMIT_DONE", "1", 0);
+   ifn.vkGetInstanceProcAddr = vk_icdGetInstanceProcAddr;  // vkDestroyInstance: after creation
+ #else
+   loader_loaded = vulkan_instance->loader_.Load(platform::lib_names::kVulkanLoader);
