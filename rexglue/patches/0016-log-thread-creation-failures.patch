@@ -1,0 +1,42 @@
+diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
+--- a/src/core/threading_posix.cpp
++++ b/src/core/threading_posix.cpp
+@@ -857,6 +857,18 @@
+ #endif
+ #if REX_THREAD_STORES_NAME
+     stored_name_[0] = '\0';
++#endif
++  }
++  static void LogCreateFailure(const char* step, int rc, size_t stack_size) {
++#if REX_PLATFORM_PS4
++    // The OpenOrbis header declares the out parameter as size_t; the kernel writes through it.
++    size_t flexible = 0;
++    sceKernelAvailableFlexibleMemorySize(reinterpret_cast<size_t>(&flexible));
++    REXSYS_ERROR("Thread creation: {} failed: {} ({}), stack {} KiB, flexible memory available {} KiB",
++                 step, rc, std::strerror(rc), stack_size / 1024, flexible / 1024);
++#else
++    REXSYS_ERROR("Thread creation: {} failed: {} ({}), stack {} KiB", step, rc, std::strerror(rc),
++                 stack_size / 1024);
+ #endif
+   }
+   bool Initialize(Thread::CreationParameters params, ThreadStartData* start_data) {
+@@ -864,7 +876,8 @@
+     pthread_attr_t attr;
+     if (pthread_attr_init(&attr) != 0)
+       return false;
+-    if (pthread_attr_setstacksize(&attr, params.stack_size) != 0) {
++    if (int rc = pthread_attr_setstacksize(&attr, params.stack_size); rc != 0) {
++      LogCreateFailure("pthread_attr_setstacksize", rc, params.stack_size);
+       pthread_attr_destroy(&attr);
+       return false;
+     }
+@@ -880,7 +893,8 @@
+         return false;
+       }
+     }
+-    if (pthread_create(&thread_, &attr, ThreadStartRoutine, start_data) != 0) {
++    if (int rc = pthread_create(&thread_, &attr, ThreadStartRoutine, start_data); rc != 0) {
++      LogCreateFailure("pthread_create", rc, params.stack_size);
+       pthread_attr_destroy(&attr);
+       return false;
+     }
