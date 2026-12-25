@@ -105,7 +105,14 @@ jobs:
           llvm-nm -C "$elf" > "$RUNNER_TEMP/suite.syms"  # to a file: grep -q + pipefail breaks the pipe
           grep -q '__is_posix_terminal' "$RUNNER_TEMP/suite.syms" \
             || { echo "!! $elf has no libc++ 22 print support linked" >&2; exit 1; }
-          echo "OK: $elf built against our libc++ only"
+          # Sony's libc (SceLibcInternal) must not be linked either: its malloc/stdio/__cxa_* win over
+          # the SDK's for whatever it defines first, which broke std::print and crashed a throw on the
+          # PS4 while the same test, linked without it, passed both.
+          llvm-readelf -d "$elf" > "$RUNNER_TEMP/suite.dyn"
+          if grep -q 'libSceLibcInternal' "$RUNNER_TEMP/suite.dyn"; then
+            echo "!! $elf links Sony's libc (libSceLibcInternal)" >&2; grep NEEDED "$RUNNER_TEMP/suite.dyn" >&2; exit 1
+          fi
+          echo "OK: $elf built against our libc++ only, without Sony's libc"
 
       - id: pkg
         uses: ./.github/actions/ps4-package
