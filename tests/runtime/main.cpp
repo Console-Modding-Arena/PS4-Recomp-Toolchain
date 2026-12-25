@@ -495,6 +495,9 @@ int main() {
       return Result{false, std::format("base 2^{}, commit FAILED", bit)};
     }
     const bool fresh_zero = g.base[0xA0002000] == 0 && g.base[0x90000020] == 0;
+    // Heaps with 4 KiB pages never commit on a 16 KiB-page host, they only protect.
+    const bool protect_only = mem::Protect(g.base + 0x30000000, 64 * 1024, mem::PageAccess::kReadWrite, nullptr) &&
+                              (g.base[0x30000010] = 0x11, g.base[0x30000010] == 0x11);
     // 0xA0001000 (physical 64K view), the physical 4K view at 0xE0000000 and the raw physical view at
     // 0x100001000 are the same byte. The 4K view's file offset is 0x100001000 rounded down to the
     // allocation granularity, so with pages above 4 KiB (the PS4: 16 KiB) the byte is at 0xE0001000.
@@ -508,10 +511,11 @@ int main() {
                       commit(0xA0000000) && g.base[0xA0001000] == 0x5A;
     unmap_views(g, g.mapped);
     mem::CloseFileMappingHandle(g.handle, name);
-    return Result{alias && alias2 && fresh_zero && kept,
-                  std::format("base 2^{}, physical aliases {}, xex aliases {}, fresh memory {}, decommit {}", bit,
-                              alias ? "ok" : "WRONG", alias2 ? "ok" : "WRONG", fresh_zero ? "zero" : "NOT zero",
-                              kept ? "keeps data" : "LOST data")};
+    return Result{alias && alias2 && fresh_zero && kept && protect_only,
+                  std::format("base 2^{}, physical aliases {}, xex aliases {}, fresh memory {}, decommit {}, protect "
+                              "without commit {}",
+                              bit, alias ? "ok" : "WRONG", alias2 ? "ok" : "WRONG", fresh_zero ? "zero" : "NOT zero",
+                              kept ? "keeps data" : "LOST data", protect_only ? "writable" : "FAILED")};
   });
 
 #if defined(__ORBIS__)

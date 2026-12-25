@@ -271,7 +271,22 @@ diff --git a/src/core/memory_posix.cpp b/src/core/memory_posix.cpp
    int flags = MAP_PRIVATE | MAP_ANONYMOUS;
  #if REX_PLATFORM_MAC
    if (access == PageAccess::kExecuteReadWrite || access == PageAccess::kExecuteReadOnly) {
-@@ -452,7 +525,11 @@
+@@ -368,6 +441,14 @@
+   }
+ #endif
+ 
++#if REX_PLATFORM_PS4
++  // Heaps with pages smaller than the host's never commit: they only set protections, trusting the
++  // view to have memory behind it, as a shared memory file does. Here memory comes with the first
++  // access granted (WWE on hardware: endless faults at guest 0x30000000, 2026-12-25).
++  if (access != PageAccess::kNoAccess && BackFileViews(base_address, length) == false) {
++    return false;
++  }
++#endif
+   uint32_t prot = ToPosixProtectFlags(access);
+   int ret = mprotect(base_address, length, prot);
+   if (ret != 0) {
+@@ -452,7 +533,11 @@
  
  FileMappingHandle CreateFileMappingHandle(const std::filesystem::path& path, size_t length,
                                            PageAccess access, bool commit) {
@@ -284,7 +299,7 @@ diff --git a/src/core/memory_posix.cpp b/src/core/memory_posix.cpp
    // TODO(Triang3l): Check if memfd can be used instead on API 30+.
    if (android_ASharedMemory_create_) {
      int sharedmem_fd = android_ASharedMemory_create_(path.c_str(), length);
-@@ -509,6 +586,13 @@
+@@ -509,6 +594,13 @@
  }
  
  void CloseFileMappingHandle(FileMappingHandle handle, const std::filesystem::path& path) {
@@ -298,7 +313,7 @@ diff --git a/src/core/memory_posix.cpp b/src/core/memory_posix.cpp
    close(static_cast<int>(handle));
  #if !REX_PLATFORM_ANDROID
    auto full_path = MakeShmName(path);
-@@ -518,6 +602,31 @@
+@@ -518,6 +610,31 @@
  
  void* MapFileView(FileMappingHandle handle, void* base_address, size_t length, PageAccess access,
                    size_t file_offset) {
@@ -330,7 +345,7 @@ diff --git a/src/core/memory_posix.cpp b/src/core/memory_posix.cpp
    // file_offset must be page-aligned
    const size_t page = page_size();
    if (file_offset % page != 0) {
-@@ -550,6 +659,12 @@
+@@ -550,6 +667,12 @@
  }
  
  bool UnmapFileView(FileMappingHandle handle, void* base_address, size_t length) {
