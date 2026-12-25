@@ -1,0 +1,45 @@
+diff --git a/src/core/CMakeLists.txt b/src/core/CMakeLists.txt
+--- a/src/core/CMakeLists.txt
++++ b/src/core/CMakeLists.txt
+@@ -77,2 +77,5 @@
+     if(PS4)
++        # Every exit (exit, _Exit, std::_Exit end in libkernel's _exit) asks the system to close the app.
++        target_sources(rexcore PRIVATE exit_ps4.cpp)
++        target_link_options(rexcore PUBLIC "LINKER:--wrap=_exit")
+         # Route every fma call, generated code included, through the SDK libc fix in fma_ps4.cpp.
+diff --git a/src/system/CMakeLists.txt b/src/system/CMakeLists.txt
+--- a/src/system/CMakeLists.txt
++++ b/src/system/CMakeLists.txt
+@@ -116,2 +116,5 @@
+     target_link_options(rexruntime PUBLIC "LINKER:--wrap=sceKernelAllocateDirectMemory")
++    # rexcore's exit wrap (exit_ps4.cpp) and the library its sceSystemServiceLoadExec lives in.
++    target_link_options(rexruntime PUBLIC "LINKER:--wrap=_exit")
++    target_link_libraries(rexruntime PUBLIC SceSystemService)
+ endif()
+diff --git a/src/core/exit_ps4.cpp b/src/core/exit_ps4.cpp
+new file mode 100644
+--- /dev/null
++++ b/src/core/exit_ps4.cpp
+@@ -0,0 +1,22 @@
++// The PS4 does not let a program end its own process: libkernel's _exit, where exit, _Exit and
++// std::_Exit all end up, dies with SIGSYS, and the system shows that as a crash. A program asks the
++// system to close it instead, with sceSystemServiceLoadExec("exit"), as PS4 homebrew does. Every PS4
++// link wraps _exit (-Wl,--wrap=_exit) through this. Built for the PS4 only (CMake).
++#include <atomic>
++
++#include <orbis/SystemService.h>
++#include <orbis/libkernel.h>
++
++extern "C" [[noreturn]] void __real__exit(int code);
++
++extern "C" [[noreturn]] void __wrap__exit(int code) {
++  static std::atomic<bool> asked{false};
++  // The first caller asks; a thread exiting at the same time only waits for the same close.
++  if (!asked.exchange(true) && sceSystemServiceLoadExec("exit", nullptr) != 0) {
++    __real__exit(code);  // refused (too early to ask, say): end as before
++  }
++  // _exit never returns, and the system closes the app in its own time. If it never does, end as before
++  // rather than hang.
++  for (int waited_ms = 0; waited_ms < 10'000; waited_ms += 100) sceKernelUsleep(100'000);
++  __real__exit(code);
++}
