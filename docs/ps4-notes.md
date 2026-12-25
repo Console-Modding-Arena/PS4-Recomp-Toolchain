@@ -5,8 +5,10 @@ trip; the fix is already in a patch here, so a new port should not hit it again.
 
 ## Checklist before the first PS4 run
 
-1. Every patch in `rexglue/patches/` applies to the game's SDK copy (it may differ from upstream:
-   apply with `patch -p1` and check offsets/rejects, regenerate patches against plain ReXGlue).
+1. Every patch in `rexglue/patches/` applies strictly (`git apply`, as `apply-patches.sh` does) both
+   to plain ReXGlue and after the game's own SDK patches. A hunk whose context lines the game's
+   patches change fails only in the second order: anchor it on lines both trees share (fewer
+   context lines are fine). Check both orders before committing a patch.
 2. The codegen output was regenerated *after* the patches (the template in 0014 changes
    generated code; an old generated `*_pch.h` keeps the bug).
 3. The eboot's last RW `LOAD` segment has `filesz == memsz` (`ps4-data-in-file.ld`; CI checks it).
