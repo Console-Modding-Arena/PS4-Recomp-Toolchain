@@ -1,0 +1,48 @@
+diff --git a/include/rex/system/xmemory.h b/include/rex/system/xmemory.h
+--- a/include/rex/system/xmemory.h
++++ b/include/rex/system/xmemory.h
+@@ -36,10 +36,11 @@
+ /// sets host_address_offset when allocation_granularity() > 0x1000:
+ ///   - Windows:        64KB granularity  -> offset
+ ///   - macOS arm64:    16KB granularity  -> offset
++///   - PS4:            16KB granularity  -> offset
+ ///   - macOS x86_64:    4KB granularity  -> no offset
+ ///   - Linux (any):     4KB granularity  -> no offset (mmap handles it natively)
+ constexpr u32 PhysicalHostOffset([[maybe_unused]] u32 guest_addr) noexcept {
+-#if REX_PLATFORM_WIN32 || (REX_PLATFORM_MAC && defined(__aarch64__))
++#if REX_PLATFORM_WIN32 || (REX_PLATFORM_MAC && defined(__aarch64__)) || REX_PLATFORM_PS4
+   return (guest_addr >= 0xE0000000u) ? 0x1000u : 0u;
+ #else
+   return 0u;
+diff --git a/resources/templates/codegen/pch_h.inja b/resources/templates/codegen/pch_h.inja
+--- a/resources/templates/codegen/pch_h.inja
++++ b/resources/templates/codegen/pch_h.inja
+@@ -124,7 +124,9 @@
+ // Memory Access
+ //=============================================================================
+ 
+-#if REX_PLATFORM_WIN32 || (REX_PLATFORM_MAC && REX_ARCH_ARM64)
++// Must match rex::memory::detail::PhysicalHostOffset (xmemory.h): hosts whose allocation granularity
++// is above 4 KB (Windows, Apple silicon, the PS4).
++#if REX_PLATFORM_WIN32 || (REX_PLATFORM_MAC && REX_ARCH_ARM64) || REX_PLATFORM_PS4
+ #define REX_PHYS_HOST_OFFSET(addr) (((u32)(addr) >= 0xE0000000u) ? 0x1000u : 0u)
+ #else
+ #define REX_PHYS_HOST_OFFSET(addr) 0u
+diff --git a/src/system/xmemory.cpp b/src/system/xmemory.cpp
+--- a/src/system/xmemory.cpp
++++ b/src/system/xmemory.cpp
+@@ -200,6 +200,14 @@
+                               0x20000000, 16 * 1024 * 1024, &heaps_.physical);
+   heaps_.vE0000000.Initialize(this, virtual_membase_, memory::HeapType::kGuestPhysical, 0xE0000000,
+                               0x1FD00000, 4096, &heaps_.physical);
++  // The mapping's 0xE0000000 offset and the one guest accesses add (PhysicalHostOffset, and
++  // REX_PHYS_HOST_OFFSET in recompiled code) must agree, or the CPU and the GPU see that heap 4 KB
++  // apart (the PS4 hung waiting for GPU progress, 2026-12-25).
++  if (heaps_.vE0000000.host_address_offset() != memory::detail::PhysicalHostOffset(0xE0000000)) {
++    REXSYS_ERROR("0xE0000000 host offset: the mapping uses 0x{:X}, guest accesses add 0x{:X}",
++                 heaps_.vE0000000.host_address_offset(), memory::detail::PhysicalHostOffset(0xE0000000));
++    return false;
++  }
+ 
+   // Protect the first and last 64kb of memory.
+   heaps_.v00000000.AllocFixed(0x00000000, 0x10000, 0x10000,
