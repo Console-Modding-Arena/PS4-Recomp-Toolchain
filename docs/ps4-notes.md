@@ -29,7 +29,7 @@ trip; the fix is already in a patch here, so a new port should not hit it again.
 | Endless access violations on a 4 KiB guest heap | Heaps with pages smaller than 16 KiB never commit, only Protect | 0012: Protect also backs memory |
 | Game waits forever on GPU progress, GPU idle | `0xE0000000` heap is mapped 4 KiB shifted on 16 KiB-page hosts but generated code added no shift on the PS4 | 0014 (runtime helper + codegen template; startup refuses a mismatch) |
 | Log rotates away the start of the run | A retried faulting store logs forever | 0015 (first 10, then every 10000th, with host pc) |
-| `CreateThread failed`, `C0000017`, then null writes | A host thread could not start (16 MiB stack per guest thread) | 0016 logs the reason; fix pending |
+| `CreateThread failed`, `C0000017`, then null writes; `pthread_create` gives `0x80020023` (EAGAIN) with plenty of memory and only about 20 threads | Static TLS too big: libkernel refuses new threads once their TLS adds up past its limit. WWE had 69 KiB per thread, 64 KiB of it one `thread_local` buffer | Check `llvm-readelf -lW <eboot> \| grep TLS` (MemSiz). Keep big buffers off `thread_local` (heap, made on first use). Not the stack size, stack placement (0017), priority, affinity, the mapping count or a thread count: each was ruled out on hardware |
 | SIGSYS on exit | `_exit` on the PS4 | open: show the message and wait instead |
 | One frame per thread in a stack dump | libunwind from signal context on the PS4 | 0013 scans the stack for text addresses |
 
