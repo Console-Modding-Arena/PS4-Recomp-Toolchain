@@ -18,7 +18,6 @@ if(PS4)
   if(NOT PS4_LIBCXX)
     message(FATAL_ERROR "configure with -DCMAKE_TOOLCHAIN_FILE=toolchain/ps4-cxx23.cmake")
   endif()
-  target_link_libraries(platform PRIVATE SceLibcInternal)  # makecontext lives there, not in libc.a
   orbis_compat_verify()
   ps4_create_eboot(platform)
 endif()

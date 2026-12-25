@@ -8,7 +8,8 @@
 //   semaphores     unnamed sem_t posted from a signal handler (ReXGlue's thread suspend)
 //   faults         a write to a protected page: handler reads rip, the fault address and rdi from
 //                  the signal context, redirects rip and sets rax, and execution resumes there
-//   fibers         getcontext/makecontext/swapcontext with the FreeBSD layout on FreeBSD and PS4,
+//   fibers         getcontext/makecontext/swapcontext with the FreeBSD layout on FreeBSD (makecontext
+//                  is not linked on the PS4: only Sony's libc has it),
 //                  and StartContext, the makecontext the PS4 fiber backend writes out
 //   thread_local   destructors run when a thread exits
 //
@@ -237,7 +238,7 @@ ucontext_t* sys(Ctx* c) { return reinterpret_cast<ucontext_t*>(c); }
 Ctx g_main_ctx, g_fiber_ctx;
 std::atomic<int> g_fiber_steps{0};
 std::atomic<uintptr_t> g_fiber_local{0};
-void fiber_entry() {
+[[maybe_unused]] void fiber_entry() {
   int local = 0;
   g_fiber_local = reinterpret_cast<uintptr_t>(&local);
   g_fiber_steps = 1;
@@ -334,6 +335,11 @@ int main() {
   }
 
   harness::running("fibers (a crash here: the ucontext layout is wrong)");
+#if defined(__ORBIS__)
+  // makecontext is only in Sony's libc, which is not linked: it takes over malloc, stdio and the
+  // C++ runtime. The fiber backend uses StartContext instead, checked below.
+  info("fiber: libc makecontext", "skipped on the PS4 (only Sony's libc has it)");
+#else
   check("fiber: getcontext/makecontext/swapcontext there and back twice", [] {
     constexpr size_t kStack = 256 * 1024;
     std::vector<unsigned char> stack(kStack);
@@ -353,6 +359,7 @@ int main() {
     return Result{first == 1 && second == 2 && on_stack,
                   std::format("steps {} then {}, fiber ran on {} stack", first, second, on_stack ? "its own" : "the WRONG")};
   });
+#endif
 
 #if !PLATFORM_LINUX_CONTEXT
   check("fiber: StartContext (no makecontext) runs, aligns, switches and returns", [] {
