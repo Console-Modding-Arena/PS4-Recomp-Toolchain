@@ -283,14 +283,14 @@ diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
 diff --git a/src/graphics/command_processor.cpp b/src/graphics/command_processor.cpp
 --- a/src/graphics/command_processor.cpp
 +++ b/src/graphics/command_processor.cpp
-@@ -10,6 +10,7 @@
-  */
- 
- #include <algorithm>
-+#include <chrono>
+@@ -13,6 +13,7 @@
  #include <cinttypes>
  #include <cmath>
  #include <cstring>
++#include <chrono>
+ #include <string_view>
+ 
+ #include <fmt/format.h>
 @@ -989,6 +990,9 @@
  
    bool is_memory = (wait_info & 0x10) != 0;

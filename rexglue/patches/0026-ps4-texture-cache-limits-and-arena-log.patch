@@ -34,17 +34,13 @@ diff --git a/src/graphics/pipeline/texture/cache.cpp b/src/graphics/pipeline/tex
 diff --git a/src/ui/vulkan/vulkan_device.cpp b/src/ui/vulkan/vulkan_device.cpp
 --- a/src/ui/vulkan/vulkan_device.cpp
 +++ b/src/ui/vulkan/vulkan_device.cpp
-@@ -21,6 +21,10 @@
- #include <rex/logging.h>
- #include <rex/platform.h>
+@@ -23,2 +23,6 @@
  #include <rex/string.h>
 +
 +#if REX_PLATFORM_PS4
 +#include <orbis/libkernel.h>
 +#endif
  #include <rex/ui/vulkan/device.h>
- 
- REXCVAR_DEFINE_BOOL(vulkan_require_fragment_stores_and_atomics, true, "UI/Vulkan",
 @@ -849,6 +853,16 @@
      }
    }

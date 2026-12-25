@@ -2,8 +2,8 @@ diff --git a/src/graphics/command_processor.cpp b/src/graphics/command_processor
 --- a/src/graphics/command_processor.cpp
 +++ b/src/graphics/command_processor.cpp
 @@ -15,12 +15,14 @@
- #include <cmath>
  #include <cstring>
+ #include <chrono>
  #include <string_view>
 +#include <thread>
  
@@ -16,9 +16,7 @@ diff --git a/src/graphics/command_processor.cpp b/src/graphics/command_processor
  #include <rex/chrono/clock.h>
  #include <rex/graphics/command_processor.h>
  #include <rex/graphics/flags.h>
-@@ -37,6 +39,16 @@
- #include <rex/system/user_module.h>
- 
+@@ -39,2 +41,12 @@
  REXCVAR_DEFINE_BOOL(vsync, true, "GPU", "Enable vertical sync");
 +
 +#if REX_PLATFORM_PS4
@@ -31,12 +29,9 @@ diff --git a/src/graphics/command_processor.cpp b/src/graphics/command_processor
 +                     "Most guest swaps per second while vsync is on (0 = no limit)")
 +    .range(0, 1000);
  
- REXCVAR_DEFINE_BOOL(clear_memory_page_state, true, "GPU",
-                     "Refresh page-valid state from GPU-written memory at frame end. "
-@@ -961,6 +973,19 @@
- 
+@@ -962,2 +974,15 @@
    IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
- 
++
 +  if (const int32_t limit = REXCVAR_GET(swap_rate_limit); limit > 0 && REXCVAR_GET(vsync)) {
 +    using Clock = std::chrono::steady_clock;
 +    static Clock::time_point next_swap;  // only the command processor thread swaps
@@ -49,7 +44,4 @@ diff --git a/src/graphics/command_processor.cpp b/src/graphics/command_processor
 +      next_swap = now + interval;  // late or first: start over rather than burst to catch up
 +    }
 +  }
-+
-   ++counter_;
-   return true;
- }
+ 
