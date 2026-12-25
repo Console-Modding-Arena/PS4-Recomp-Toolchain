@@ -183,20 +183,6 @@ int main() {
     bool ok = ts.size() == 64 && ran == 64 && name == "rt-63";
     return Result{ok, std::format("created {}, ran {}, last name '{}'", ts.size(), int(ran), name)};
   });
-  {
-    std::atomic<bool> stop{false};
-    std::vector<std::unique_ptr<thr::Thread>> ts;
-    thr::Thread::CreationParameters p;
-    p.stack_size = 256 * 1024;
-    while (ts.size() < 512) {
-      auto t = thr::Thread::Create(p, [&] { while (!stop) thr::Sleep(5ms); });
-      if (!t) break;
-      ts.push_back(std::move(t));
-    }
-    stop = true;
-    for (auto& t : ts) thr::Wait(t.get(), false, 5000ms);
-    info("thread limit", std::format("{} threads alive at once (stopped trying at 512)", ts.size()));
-  }
   check("thread priority set and read back", [] {
     std::atomic<bool> stop{false};
     auto t = thr::Thread::Create({}, [&] { while (!stop) thr::Sleep(1ms); });
@@ -271,22 +257,30 @@ int main() {
   });
 
   // ---- memory ----
-  check("reserve 64 MiB, commit 4 KiB pages, protect and query", [] {
-    const size_t len = 64 * kMiB;
+  // In host pages (16 KiB on the PS4): AllocFixed takes whole host pages only, and the guest heaps
+  // merge guest pages into host pages before calling it.
+  check("reserve 64 MiB, commit host pages, recommit keeps data, protect and query", [] {
+    const size_t len = 64 * kMiB, pg = mem::page_size();
     auto* base = static_cast<uint8_t*>(mem::AllocFixed(nullptr, len, mem::AllocationType::kReserve, mem::PageAccess::kNoAccess));
     if (!base) return Result{false, "reserve failed"};
-    std::string t;
-    bool ok = mem::AllocFixed(base + 4096, 4096, mem::AllocationType::kCommit, mem::PageAccess::kReadWrite) == base + 4096;
-    t += std::format("commit@4K {} ", ok ? "ok" : "FAILED");
+    uint8_t* const at = base + pg;
+    std::string t = std::format("page {} ", pg);
+    bool ok = mem::AllocFixed(at, pg, mem::AllocationType::kCommit, mem::PageAccess::kReadWrite) == at;
+    t += std::format("commit {} ", ok ? "ok" : "FAILED");
     if (ok) {
-      std::memset(base + 4096, 0x5A, 4096);
+      std::memset(at, 0x5A, pg);
+      // A commit over a committed page must not replace it (a fresh mapping would zero it).
+      const bool again = mem::AllocFixed(at, pg, mem::AllocationType::kCommit, mem::PageAccess::kReadWrite) == at;
+      const bool kept = again && at[0] == 0x5A && at[pg - 1] == 0x5A;
+      t += std::format("recommit {} ", !again ? "FAILED" : kept ? "kept data" : "ZEROED the page");
+      ok &= kept;
       mem::PageAccess old = mem::PageAccess::kNoAccess, now = mem::PageAccess::kNoAccess;
-      bool p = mem::Protect(base + 4096, 4096, mem::PageAccess::kReadOnly, &old);
-      size_t qlen = 4096;
-      bool q = mem::QueryProtect(base + 4096, qlen, now);
+      bool p = mem::Protect(at, pg, mem::PageAccess::kReadOnly, &old);
+      size_t qlen = pg;
+      bool q = mem::QueryProtect(at, qlen, now);
       t += std::format("protect {} (old {}), query {} -> {} ", p, access_name(old), q, access_name(now));
       ok &= p && q && now == mem::PageAccess::kReadOnly && old == mem::PageAccess::kReadWrite;
-      ok &= mem::DeallocFixed(base + 4096, 4096, mem::DeallocationType::kDecommit);
+      ok &= mem::DeallocFixed(at, pg, mem::DeallocationType::kDecommit);
     }
     ok &= mem::DeallocFixed(base, len, mem::DeallocationType::kRelease);
     return Result{ok, t};
@@ -383,6 +377,27 @@ int main() {
     info("PS4 direct memory mapped twice", r);
   }
 #endif
+
+  // Last: it creates threads until the system refuses, and the checks after it on the PS4 could
+  // then not create one ("create failed" on every rex::thread::Thread check, 2026-12-25).
+  {
+    std::atomic<bool> stop{false};
+    std::vector<std::unique_ptr<thr::Thread>> ts;
+    thr::Thread::CreationParameters p;
+    p.stack_size = 256 * 1024;
+    while (ts.size() < 512) {
+      auto t = thr::Thread::Create(p, [&] { while (!stop) thr::Sleep(5ms); });
+      if (!t) break;
+      ts.push_back(std::move(t));
+    }
+    stop = true;
+    for (auto& t : ts) thr::Wait(t.get(), false, 5000ms);
+    info("thread limit", std::format("{} threads alive at once (stopped trying at 512)", ts.size()));
+    ts.clear();
+    auto after = thr::Thread::Create({}, [] {});
+    if (after) thr::Wait(after.get(), false, 2000ms);
+    info("thread create after the limit probe", after ? "ok" : "FAILED (threads are released late or not at all)");
+  }
 
   return harness::finish("runtime test");
 }

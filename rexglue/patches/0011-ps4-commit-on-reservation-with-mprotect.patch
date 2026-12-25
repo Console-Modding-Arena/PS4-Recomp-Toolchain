@@ -1,0 +1,20 @@
+diff --git a/src/core/memory_posix.cpp b/src/core/memory_posix.cpp
+--- a/src/core/memory_posix.cpp
++++ b/src/core/memory_posix.cpp
+@@ -262,11 +262,11 @@
+       break;
+   }
+ 
+-    // On macOS, MAP_FIXED_NOREPLACE is unavailable. kCommit on a pre-reserved
+-    // range uses mprotect to avoid clobbering the existing reservation. Do not
+-    // widen sub-host-page requests here - higher-level guest heaps must reconcile
+-    // all guest permissions sharing a host page first.
+-#if REX_PLATFORM_MAC
++    // On macOS and the PS4, MAP_FIXED_NOREPLACE is unavailable. kCommit on a pre-reserved
++    // range uses mprotect to avoid clobbering the existing reservation (MAP_FIXED would zero
++    // pages already committed). Do not widen sub-host-page requests here - higher-level guest
++    // heaps must reconcile all guest permissions sharing a host page first (16 KiB on the PS4).
++#if REX_PLATFORM_MAC || REX_PLATFORM_PS4
+   if (base_address != nullptr && allocation_type == AllocationType::kCommit) {
+     const size_t host_page = page_size();
+     const uintptr_t address = reinterpret_cast<uintptr_t>(base_address);
