@@ -25,3 +25,5 @@ add any of these are closed.
 
 - [skate3-ps4](https://github.com/OnlyMoisties/skate3-ps4): Skate 3, ReXGlue, OpenOrbis, Mesa RADV
 - [gta4-ps4](https://github.com/plastikman/gta4-ps4): GTA IV, LibertyRecomp, OpenOrbis, Mesa RADV
+
+See [CREDITS.md](CREDITS.md) for code taken from others and the projects this builds on.

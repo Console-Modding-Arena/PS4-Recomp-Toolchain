@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: MIT
+# libc++ configuration from skate3-ps4 (OnlyMoisties), toolchain/libcxx-ps4.cmake; see CREDITS.md.
 # CMake cache script: libc++ + libc++abi (LLVM 22) as static libraries for the PS4, against the
 # OpenOrbis SDK's musl libc and the orbis-compat header overlay. The SDK's own libc++ is version 11,
 # too old for the C++23 the ReXGlue runtime is written in.
