@@ -34,13 +34,10 @@ diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
  
  #include <execinfo.h>
  #include <pthread.h>
-@@ -146,6 +149,118 @@
- extern "C" int __unw_step(void* cursor);
- extern "C" int __unw_get_reg(void* cursor, int reg, uint64_t* value);
- constexpr int kUnwRegIp = -1;
-+#endif
-+
-+#if REX_PLATFORM_PS4
+@@ -149,6 +152,118 @@
+ #endif
+ 
+ #if REX_PLATFORM_PS4
 +// Thread census: every pthread_create in the binary (-Wl,--wrap, Mesa and libc++ included) counted
 +// by its creator, so a failed creation can say who holds the threads. Nothing here logs: logging can
 +// start a thread. shortcut: creators come from a stack scan (some entries stale) and slots are
@@ -150,9 +147,12 @@ diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
 +  CensusLeave();
 +  __real_pthread_exit(value);
 +}
- #endif
- 
- #if REX_PLATFORM_PS4
++#endif
++
++#if REX_PLATFORM_PS4
+ // When unwinding stops early, the words on the stack that point into the binary's code are the
+ // likely callers (some are stale: the reader checks each is preceded by a call). Stops at the end
+ // of the stack's mapping.
 @@ -894,6 +1009,7 @@
                   "memory available {} KiB, kernel threads in this process {}, rex threads {}",
                   step, rc, std::strerror(rc), stack_size / 1024, flexible / 1024, direct / 1024, kernel_threads,

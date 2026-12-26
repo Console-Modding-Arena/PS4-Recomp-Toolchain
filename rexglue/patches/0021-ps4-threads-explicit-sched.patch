@@ -1,33 +1,13 @@
 diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
 --- a/src/core/threading_posix.cpp
 +++ b/src/core/threading_posix.cpp
-@@ -1010,6 +1010,10 @@
-                  step, rc, std::strerror(rc), stack_size / 1024, flexible / 1024, direct / 1024, kernel_threads,
-                  registered);
-     REXSYS_ERROR("Thread census: {}", CensusReport());
-+    int policy = -1;
-+    sched_param creator{};
-+    pthread_getschedparam(pthread_self(), &policy, &creator);
-+    REXSYS_ERROR("Thread creation: the creating thread has policy {} priority {}", policy, creator.sched_priority);
- #else
-     REXSYS_ERROR("Thread creation: {} failed: {} ({}), stack {} KiB", step, rc, std::strerror(rc),
-                  stack_size / 1024);
-@@ -1062,6 +1066,10 @@
+@@ -1062,6 +1062,9 @@
      if (pthread_attr_init(&attr) != 0)
        return false;
  #if REX_PLATFORM_PS4
 +    // New threads take libkernel's default policy and priority, not their creator's: game threads
-+    // get SCHED_FIFO with Xbox priorities (set_priority), and WWE's thread creations from such a
-+    // thread failed with EAGAIN while the suite's, from a default thread, did not.
++    // run SCHED_FIFO with Xbox priorities (set_priority), and threads they create inherited that.
 +    pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED);
      // libkernel's pthread_create places each stack below the last in a bounded area and fails with
      // EAGAIN after about 15 of 16 MiB (with memory to spare), so big stacks come from direct memory.
      if (params.stack_size != 0) {
-@@ -1116,6 +1124,7 @@
-         if (r.delay_ms) usleep(useconds_t(r.delay_ms) * 1000);
-         pthread_attr_t retry_attr;
-         int retry_rc = pthread_attr_init(&retry_attr);
-+        if (retry_rc == 0) pthread_attr_setinheritsched(&retry_attr, PTHREAD_EXPLICIT_SCHED);
-         if (retry_rc == 0 && r.stack != 0) {
-           retry_rc = AllocateStack(r.stack)
-                          ? pthread_attr_setstack(&retry_attr, stack_.base + kStackGuard, stack_.size - kStackGuard)

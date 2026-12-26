@@ -50,7 +50,7 @@ diff --git a/src/core/memory_posix.cpp b/src/core/memory_posix.cpp
 diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
 --- a/src/core/threading_posix.cpp
 +++ b/src/core/threading_posix.cpp
-@@ -89,6 +89,12 @@
+@@ -86,6 +86,12 @@
  #define REX_HAS_SIGEV_THREAD_ID 0
  #endif
  
@@ -63,10 +63,10 @@ diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
  namespace rex::thread {
  
  // ---- thread stack dump (DumpThreadStacks): a registry of live threads, and a signal that makes each
-@@ -1072,6 +1078,7 @@
-     pthread_getschedparam(pthread_self(), &policy, &creator);
-     REXSYS_ERROR("Thread creation: the creating thread has policy {} priority {}", policy, creator.sched_priority);
-     REXSYS_ERROR("Thread creation probes: {}", CreationProbes());
+@@ -1010,6 +1016,7 @@
+                  step, rc, std::strerror(rc), stack_size / 1024, flexible / 1024, direct / 1024, kernel_threads,
+                  registered);
+     REXSYS_ERROR("Thread census: {}", CensusReport());
 +    REXSYS_ERROR("Thread creation: {}", ::rex::memory::GuestMappingStats());
  #else
      REXSYS_ERROR("Thread creation: {} failed: {} ({}), stack {} KiB", step, rc, std::strerror(rc),

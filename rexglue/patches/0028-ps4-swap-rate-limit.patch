@@ -29,7 +29,7 @@ diff --git a/src/graphics/command_processor.cpp b/src/graphics/command_processor
 +                     "Most guest swaps per second while vsync is on (0 = no limit)")
 +    .range(0, 1000);
  
-@@ -962,2 +974,15 @@
+@@ -962,2 +974,17 @@
    IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
 +
 +  if (const int32_t limit = REXCVAR_GET(swap_rate_limit); limit > 0 && REXCVAR_GET(vsync)) {
@@ -40,8 +40,10 @@ diff --git a/src/graphics/command_processor.cpp b/src/graphics/command_processor
 +    if (next_swap > now) {
 +      std::this_thread::sleep_until(next_swap);
 +      next_swap += interval;
++    } else if (now - next_swap < 2 * interval) {
++      next_swap += interval;  // a little late: keep the schedule, or each delay lowers the average rate
 +    } else {
-+      next_swap = now + interval;  // late or first: start over rather than burst to catch up
++      next_swap = now + interval;  // first swap or a stall (loading): start over rather than burst
 +    }
 +  }
  
